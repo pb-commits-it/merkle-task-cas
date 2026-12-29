@@ -1,0 +1,15 @@
+[package]
+name = "merkle-task-cas"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+publish = false
+description = "Deterministic Merkle-DAG task runner, content-addressed storage (MTC1), and hermeticity auditor"
+
+[features]
+default = []
+mutants = []
+
+[dependencies]
+
+[dev-dependencies]

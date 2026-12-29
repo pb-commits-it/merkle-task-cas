@@ -1,0 +1,703 @@
+{
+  "schema": "mtc.plan-fixtures.v1",
+  "project": "merkle-task-cas",
+  "backlog_id": "075",
+  "stage": "W-PLAN-docs-only",
+  "expectation_provenance": "HAND_DERIVED_SPEC_EXPECTATIONS",
+  "expectation_notice": "Every expected SHA-256 digest, canonical preimage, topological schedule, cycle witness, dirty set, and error code in this file is a hand-derived / specification-derived reference expectation computed directly from the MTC1 canonical wire grammar and FIPS 180-4 SHA-256 specification during the docs-only W-PLAN stage. Zero compiled product code exists yet; W-IMPL tests must assert live implementation outputs against these reference vectors.",
+  "wire_spec_summary": {
+    "integer_endianness": "unsigned_little_endian",
+    "hash_algorithm": "FIPS-180-4-SHA-256",
+    "domain_tags": {
+      "blob": "MTC1:blob\\u0000",
+      "tree": "MTC1:tree\\u0000",
+      "action": "MTC1:action\\u0000",
+      "receipt": "MTC1:receipt\\u0000"
+    },
+    "mode_tags": {
+      "regular_file": 1,
+      "executable_file": 2,
+      "directory": 3
+    }
+  },
+  "sha256_kat": {
+    "expectation_source": "hand_derived_spec",
+    "vectors": [
+      {
+        "id": "kat_empty",
+        "input_utf8": "",
+        "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "id": "kat_abc",
+        "input_utf8": "abc",
+        "expected_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      },
+      {
+        "id": "kat_448bit_56b",
+        "input_utf8": "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+        "expected_sha256": "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+      },
+      {
+        "id": "kat_block_boundary_55b",
+        "input_repeat": { "char": "a", "count": 55 },
+        "expected_sha256": "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+      },
+      {
+        "id": "kat_block_boundary_56b",
+        "input_repeat": { "char": "a", "count": 56 },
+        "expected_sha256": "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+      },
+      {
+        "id": "kat_block_boundary_64b",
+        "input_repeat": { "char": "a", "count": 64 },
+        "expected_sha256": "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+      },
+      {
+        "id": "kat_block_boundary_65b",
+        "input_repeat": { "char": "a", "count": 65 },
+        "expected_sha256": "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
+      }
+    ]
+  },
+  "blobs": {
+    "expectation_source": "hand_derived_spec",
+    "vectors": [
+      {
+        "id": "blob_empty",
+        "content_utf8": "",
+        "byte_len": 0,
+        "expected_blob_digest": "20944bca8f7dfd9d8b245da242ff15cbcb5cbc27a9921a94f6968f6a5b03f564"
+      },
+      {
+        "id": "blob_hello",
+        "content_utf8": "hello\n",
+        "byte_len": 6,
+        "expected_blob_digest": "a67c6b401704ed0975eabd0197341f590ee253e903846d89a38b320d9ed9a213"
+      },
+      {
+        "id": "blob_hdr_v1",
+        "content_utf8": "# hdr v1\n",
+        "byte_len": 9,
+        "expected_blob_digest": "5170bcf7a3ca9a690d03d42bf4e46f4b8e4ba882edb40fcd54804d5168cc968a"
+      },
+      {
+        "id": "blob_hdr_v2",
+        "content_utf8": "# hdr v2\n",
+        "byte_len": 9,
+        "expected_blob_digest": "cfd1f1c91b794dbff44159c24b9843c08d18e821ee32e4bf3dd0a70a33187eeb"
+      },
+      {
+        "id": "blob_tree_mimic",
+        "note": "Raw bytes equal exact preimage of empty MTC1:tree; domain separation ensures blob_digest != tree_empty_digest",
+        "content_hex": "4d5443313a747265650000000000",
+        "byte_len": 14,
+        "expected_blob_digest": "ed171d51ef3a277ddb55697f40a21003461514df5284f4fc2b73d9dd4da86694",
+        "must_not_equal_tree_empty": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964"
+      }
+    ]
+  },
+  "trees": {
+    "expectation_source": "hand_derived_spec",
+    "vectors": [
+      {
+        "id": "tree_empty",
+        "files": {},
+        "canonical_preimage_hex": "4d5443313a747265650000000000",
+        "expected_tree_digest": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964"
+      },
+      {
+        "id": "tree_nested_regular",
+        "files": {
+          "src/a.txt": { "mode_tag": 1, "content_utf8": "hello\n" }
+        },
+        "expected_subdir_src_digest": "e2514f4bda7c8d1ddf86ad842a8c47868bcd58159af018cc333763e799f72445",
+        "expected_tree_digest": "41cafbbac18891a4206a9770c33b57b6f27ff3765113d76936fcbdf12f29b806"
+      },
+      {
+        "id": "tree_nested_exec",
+        "files": {
+          "src/a.txt": { "mode_tag": 2, "content_utf8": "hello\n" }
+        },
+        "expected_tree_digest": "b9370f7d0fe43898526b66c8301c97ba7e5b181093183547e19b01f7cd7eeadb",
+        "must_not_equal_regular": "41cafbbac18891a4206a9770c33b57b6f27ff3765113d76936fcbdf12f29b806"
+      },
+      {
+        "id": "tree_order_invariance",
+        "discriminator": "D-03",
+        "theorem": "Theorem-3",
+        "entries_order_a": [
+          { "name": "a.txt", "mode_tag": 1, "content_utf8": "alpha\n", "expected_blob_digest": "47ccb2f6b1ed8b026c87c6798940211364443751cf09e258e481acf36edba224" },
+          { "name": "b.txt", "mode_tag": 1, "content_utf8": "beta\n", "expected_blob_digest": "aeda144ada28a5376d637b6b6f5b306df0a56ce022ce453c7be26b95d0974fe1" },
+          { "name": "c.txt", "mode_tag": 1, "content_utf8": "gamma\n", "expected_blob_digest": "f943bf470abd31d5c688213d9c1e14e07cc08f3101f3c6ea46ade3bb5e779caf" }
+        ],
+        "entries_order_b": ["c.txt", "b.txt", "a.txt"],
+        "expected_canonical_tree_digest": "d94f8a818c593b1acc52efffa715300b3a2d3a776846c46ecc1e0a5a33c0aa62",
+        "mutant_unsorted_cba_digest": "6f5fb2960d0704c08b816a94ac6153cd3c92d42e16239ecaeeb99c1b1e588576"
+      }
+    ]
+  },
+  "action_framing": {
+    "expectation_source": "hand_derived_spec",
+    "theorem": "Theorem-1",
+    "discriminator": "D-01",
+    "argv_collision_pair": {
+      "task_id": "t_frame",
+      "env": {},
+      "input_tree_digest": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964",
+      "dep_output_digests": [],
+      "declared_output_paths": ["out/f.txt"],
+      "case_a": {
+        "argv": ["builtin:concat", "ab", "c"],
+        "canonical_preimage_hex": "4d5443313a616374696f6e0007000000745f6672616d65030000000e0000006275696c74696e3a636f6e6361740200000061620100000063000000004bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a9069640000000001000000090000006f75742f662e747874",
+        "expected_action_digest": "ee9e4b7417b801527e562cb5529e407b683058e4c4291cef7b7dbfb43369589a"
+      },
+      "case_b": {
+        "argv": ["builtin:concat", "a", "bc"],
+        "canonical_preimage_hex": "4d5443313a616374696f6e0007000000745f6672616d65030000000e0000006275696c74696e3a636f6e6361740100000061020000006263000000004bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a9069640000000001000000090000006f75742f662e747874",
+        "expected_action_digest": "1fa2aa655b9a40812d4f18b5f6eeaa52ec5c6f1143bbcef9e53667abc1991cf6"
+      },
+      "assertion": "case_a.expected_action_digest != case_b.expected_action_digest"
+    },
+    "env_collision_pair": {
+      "task_id": "t_env",
+      "argv": ["builtin:copy"],
+      "input_tree_digest": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964",
+      "dep_output_digests": [],
+      "declared_output_paths": ["out/f.txt"],
+      "case_a": {
+        "env": { "AB": "C" },
+        "expected_action_digest": "e53318e5538049b8810ac4ce52deb2a7dcabc78ecc052c4e2dbd2aeb966e5032"
+      },
+      "case_b": {
+        "env": { "A": "BC" },
+        "expected_action_digest": "1f0c2244224e123683fce5b59d9f37bf79bcb868cdf932e621f52ccd65d8f63b"
+      },
+      "assertion": "case_a.expected_action_digest != case_b.expected_action_digest"
+    },
+    "env_order_invariance": {
+      "task_id": "t_env_ord",
+      "argv": ["builtin:copy"],
+      "env_order_a": [["Z", "1"], ["A", "2"]],
+      "env_order_b": [["A", "2"], ["Z", "1"]],
+      "input_tree_digest": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964",
+      "dep_output_digests": [],
+      "declared_output_paths": ["out/f.txt"],
+      "expected_action_digest": "f20cf651e9453b6ba9120ba6fc4af54da1c64c347433ae519dc622e2de8b6a9c"
+    }
+  },
+  "dag_diamond_incremental": {
+    "expectation_source": "hand_derived_spec",
+    "theorems": ["Theorem-2", "Theorem-3"],
+    "discriminator": "D-02",
+    "workspace_v1": {
+      "src/hdr.txt": "# hdr v1\n",
+      "src/left.txt": "left\n",
+      "src/right.txt": "right\n",
+      "src/side.txt": "side-data\n"
+    },
+    "workspace_v2_delta": {
+      "src/hdr.txt": "# hdr v2\n"
+    },
+    "manifest": {
+      "schema": "mtc.manifest.v1",
+      "tasks": [
+        {
+          "id": "app_bundle",
+          "deps": ["mid_right", "mid_left"],
+          "inputs": [],
+          "outputs": ["out/bundle.txt"],
+          "env": {},
+          "argv": ["builtin:concat", "--sep", "---\n", "--in", "out/left.txt", "--in", "out/right.txt", "--out", "out/bundle.txt"]
+        },
+        {
+          "id": "side_report",
+          "deps": [],
+          "inputs": ["src/side.txt"],
+          "outputs": ["out/side.txt"],
+          "env": {},
+          "argv": ["builtin:copy", "--in", "src/side.txt", "--out", "out/side.txt"]
+        },
+        {
+          "id": "mid_right",
+          "deps": ["leaf_hdr"],
+          "inputs": ["src/right.txt"],
+          "outputs": ["out/right.txt"],
+          "env": { "LANE": "R" },
+          "argv": ["builtin:concat", "--in", "out/hdr.txt", "--in", "src/right.txt", "--out", "out/right.txt"]
+        },
+        {
+          "id": "leaf_hdr",
+          "deps": [],
+          "inputs": ["src/hdr.txt"],
+          "outputs": ["out/hdr.txt"],
+          "env": {},
+          "argv": ["builtin:copy", "--in", "src/hdr.txt", "--out", "out/hdr.txt"]
+        },
+        {
+          "id": "mid_left",
+          "deps": ["leaf_hdr"],
+          "inputs": ["src/left.txt"],
+          "outputs": ["out/left.txt"],
+          "env": { "LANE": "L" },
+          "argv": ["builtin:concat", "--in", "out/hdr.txt", "--in", "src/left.txt", "--out", "out/left.txt"]
+        }
+      ]
+    },
+    "expected_kahn_lex_order": ["leaf_hdr", "mid_left", "mid_right", "app_bundle", "side_report"],
+    "v1_cold_run": {
+      "expected_exit_code": 0,
+      "tasks": {
+        "leaf_hdr": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "5dc2ab4e61e268b43bd5d998aa6b4c41e816331d9cf552c2d5d4949b207954fa",
+          "expected_action_digest": "6b04004f50b3b0c3cc0a106cc2bc4245ed63df8e9a7deac1e5678e809063cdba",
+          "expected_output_tree_digest": "541042ccc8da9881a617f56ef0772759be7e4616544c0e6f66dc3b2c14f6557b",
+          "expected_receipt_sha256": "45aaa74c78c3beefb188f69f0e6f095c3502aa53a7f6ae4d28e2710cad4d84bb",
+          "expected_output_blob_digest": "5170bcf7a3ca9a690d03d42bf4e46f4b8e4ba882edb40fcd54804d5168cc968a"
+        },
+        "mid_left": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "0882c0e8433f8eab5e3e4bfc2315cc7c95b180fb46bcbcc5127b8a6e14225615",
+          "expected_action_digest": "98a46c5bd940fd07acf6563cc34b03a2e349a4cc83c4a0741c8e6daf49ec585f",
+          "expected_output_tree_digest": "d1f359a8d5f6d7bdb5b1c7a3073fe3bb3a9ab734536fe1806f3474efe0725077",
+          "expected_receipt_sha256": "4b4bc32383f99a54a3b515890ae0b95158c3b7a3f7bcffff8143419a9a17ab2b",
+          "expected_output_blob_digest": "11adb6177a66c2cd6085ef3cc1fe209a867e51b8aad857e65bb5b8aa0d75766b",
+          "mutant_nodeps_action_digest": "ddf44b8e5389efa0e478141bd912c921a79e173a0f160ec36254150c65e6e550"
+        },
+        "mid_right": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "a733d984214e736ef1de857025cb0d0556efafdbe0cf52a9c0bc1aa3e96916a9",
+          "expected_action_digest": "df82efff19c097e71c82d40910390521f03a9fd797b19ca9fe181916063c5542",
+          "expected_output_tree_digest": "5c0209027628e02e4be5f9f5be969f25ffa59725152c8b4c078ce946750bb250",
+          "expected_receipt_sha256": "5a5cddf7eabe59410c24ac852e4452a209007d5842a3c5dcfabb6ebd3c13f3bc",
+          "expected_output_blob_digest": "20322657a9e1d294ab9474a1bf2dccf7b2edee36caa1b7d771c2ee51fb648245"
+        },
+        "app_bundle": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964",
+          "expected_action_digest": "3c191acd8ede8c118de79a1b0304a8fbd64b2e089917c752f37e9e2b5454791e",
+          "expected_output_tree_digest": "6e47ef0f83e9d679794d0b6c45e4e44ac36b3ce177fe6e83ac80c373157773e0",
+          "expected_receipt_sha256": "cfed4fd931f2ef85251beb2dfa19afdd4e07759368f95b6f934f15c8ac79ee1b",
+          "expected_output_blob_digest": "5cc09d5b769b7449360dcc339d608703b3b00a97ab240a26b793e759279ad5dd"
+        },
+        "side_report": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "cfb5bc1fbd46a897999d4fbe610132f7bc1859faa6f4c450a2fb2287ef26e1fd",
+          "expected_action_digest": "eb14489a52f12aa887c147067de67d0f79d93044ae591e403f992fe0c6415bd0",
+          "expected_output_tree_digest": "8ef9e440094d26c6040f6172d0ff1e905d62296fc92c50b03e7049fa13cf18ec",
+          "expected_receipt_sha256": "2bad01282ef514737de9b9d73be9c3d4bb14a30f53ad5c0be3557c682dd95c8a",
+          "expected_output_blob_digest": "dd8413abd559ddf8520601612aa1d6215c171a3d94757f57a6b42b20117c3164"
+        }
+      }
+    },
+    "v2_leaf_mutation": {
+      "expected_plan_statuses": {
+        "leaf_hdr": "dirty_direct",
+        "mid_left": "dirty_transitive",
+        "mid_right": "dirty_transitive",
+        "app_bundle": "dirty_transitive",
+        "side_report": "cache_hit"
+      },
+      "expected_exit_code": 0,
+      "tasks": {
+        "leaf_hdr": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "19c063437c38a4855c5fbcc4d47dc03ae7de3083c8028c21fc07b8dc726abbb7",
+          "expected_action_digest": "e830f0a9f6890fc81a5a6bfe27c73fcd5fd24431443b3481ddad289ffb6661b4",
+          "expected_output_tree_digest": "6e8e7e20ec41b408166cbb548b2b991bff4ea95cb7c6aeaa3b3bde3db6f95859",
+          "expected_receipt_sha256": "fa23351339130fe16f1721f9fbc37e005299985ed614e39456043974f4c44fb1",
+          "expected_output_blob_digest": "cfd1f1c91b794dbff44159c24b9843c08d18e821ee32e4bf3dd0a70a33187eeb"
+        },
+        "mid_left": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "0882c0e8433f8eab5e3e4bfc2315cc7c95b180fb46bcbcc5127b8a6e14225615",
+          "expected_action_digest": "4e85d2ab75e2f657c29bc79654af58d2a219b426b7187bed0448115f845c5e92",
+          "expected_output_tree_digest": "aaca852cf8a3c9eba4b636b5a0f4a97379315c57aa616fa3796fb5adb519644b",
+          "expected_receipt_sha256": "ed6a2b909ebb6123f1559eaff14ba88b665acaca15fd2ea30739e245ccb9669f",
+          "expected_output_blob_digest": "9d5059cab53f2ae4f9d703e699da3c7d28704a19b61647b84b92425182b6d369",
+          "mutant_nodeps_action_digest": "ddf44b8e5389efa0e478141bd912c921a79e173a0f160ec36254150c65e6e550"
+        },
+        "mid_right": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "a733d984214e736ef1de857025cb0d0556efafdbe0cf52a9c0bc1aa3e96916a9",
+          "expected_action_digest": "9f478a4ef435b9a7c8da5895948b93d8b87b5be54d490b8d3c2cd803fda7c015",
+          "expected_output_tree_digest": "707c4b0009d1a428bc7bb39f8fc1ccc4efde7fc72d6cb4ce9d2aeaaa83c8842b",
+          "expected_receipt_sha256": "3ed7d08cb1fb55d3ca28b8139ec6c2d2abc299fec8a3540f66b3cdd2e22b0758",
+          "expected_output_blob_digest": "74654c196066c45d5e3375eff6c37cc6a5ff17c6a2c15a51fe4ecc2e65426625"
+        },
+        "app_bundle": {
+          "expected_status": "executed",
+          "expected_input_tree_digest": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964",
+          "expected_action_digest": "0bafaaaef77c2f80f8ed9a4376191b7825458ff1e16ac5621b2b3e4c4c92c9b5",
+          "expected_output_tree_digest": "a7b843594cca826459f88385c274db9951b518408321aa466adb7a7b10eb7e3f",
+          "expected_receipt_sha256": "d8ffb63827e3a725cceb10cf1234baba410c7e9c63744b7c52664c24ced5af9c",
+          "expected_output_blob_digest": "ea7cad2bbc15648e4b48371a843366718dc9b784647a501f34c3a86ebc1c28e8"
+        },
+        "side_report": {
+          "expected_status": "cache_hit",
+          "expected_input_tree_digest": "cfb5bc1fbd46a897999d4fbe610132f7bc1859faa6f4c450a2fb2287ef26e1fd",
+          "expected_action_digest": "eb14489a52f12aa887c147067de67d0f79d93044ae591e403f992fe0c6415bd0",
+          "expected_output_tree_digest": "8ef9e440094d26c6040f6172d0ff1e905d62296fc92c50b03e7049fa13cf18ec",
+          "expected_receipt_sha256": "2bad01282ef514737de9b9d73be9c3d4bb14a30f53ad5c0be3557c682dd95c8a",
+          "expected_output_blob_digest": "dd8413abd559ddf8520601612aa1d6215c171a3d94757f57a6b42b20117c3164"
+        }
+      }
+    }
+  },
+  "dag_early_cutoff": {
+    "expectation_source": "hand_derived_spec",
+    "theorem": "Theorem-2-early-cutoff",
+    "workspace_v1": { "src/msg.txt": "aaaa\n" },
+    "workspace_v2": { "src/msg.txt": "bbbb\n" },
+    "manifest": {
+      "schema": "mtc.manifest.v1",
+      "tasks": [
+        {
+          "id": "t_count",
+          "deps": [],
+          "inputs": ["src/msg.txt"],
+          "outputs": ["out/len.json"],
+          "env": {},
+          "argv": ["builtin:count-bytes", "--mode", "bytes-only", "--in", "src/msg.txt", "--out", "out/len.json"]
+        },
+        {
+          "id": "t_wrap",
+          "deps": ["t_count"],
+          "inputs": [],
+          "outputs": ["out/final.json"],
+          "env": {},
+          "argv": ["builtin:copy", "--in", "out/len.json", "--out", "out/final.json"]
+        }
+      ]
+    },
+    "v1": {
+      "t_count": {
+        "expected_status": "executed",
+        "expected_input_tree_digest": "e6561d182020a54d0b6cec1085753146fc3c67ee70d15a88e1eef1fc2bb9efc7",
+        "expected_action_digest": "9a285bb74a8983817de0c88679b62aebf33a2c665e1bfb927d3354a0eebb7335",
+        "expected_output_tree_digest": "882a596c8a1b467347f1c049285bb94e5f6581e68ec9e44e532c20a8e4453bb1"
+      },
+      "t_wrap": {
+        "expected_status": "executed",
+        "expected_input_tree_digest": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964",
+        "expected_action_digest": "a0538e2f15612dd58b29607d83cbaf571e00d54f1e2314136a08cc500b83b933",
+        "expected_output_tree_digest": "d39e1a1c6644bb3e675b0fd1f1bda8a9da947dcbfb9880ece0da4afdec9e2b8c"
+      }
+    },
+    "v2_same_byte_len": {
+      "expected_plan_statuses": { "t_count": "dirty_direct", "t_wrap": "dirty_transitive" },
+      "t_count": {
+        "expected_status": "executed",
+        "expected_input_tree_digest": "948c7245b56cfd5ff00e5b45788ea6ca7dd07a11d2c69b12f051fa92ab8d54f3",
+        "expected_action_digest": "3c2c89333ab25e8104c07e1ad0dd7c066291ee36a1f96a261f1556ca4918d03c",
+        "expected_output_tree_digest": "882a596c8a1b467347f1c049285bb94e5f6581e68ec9e44e532c20a8e4453bb1"
+      },
+      "t_wrap": {
+        "expected_status": "cache_hit",
+        "expected_input_tree_digest": "4bc62ccc152c210e1b2841c2f6c31dbaec22bf82cfdfa0cecaa480427a906964",
+        "expected_action_digest": "a0538e2f15612dd58b29607d83cbaf571e00d54f1e2314136a08cc500b83b933",
+        "expected_output_tree_digest": "d39e1a1c6644bb3e675b0fd1f1bda8a9da947dcbfb9880ece0da4afdec9e2b8c"
+      }
+    }
+  },
+  "dag_permutation_invariance": {
+    "expectation_source": "hand_derived_spec",
+    "theorem": "Theorem-3",
+    "base_fixture": "dag_diamond_incremental",
+    "task_order_permutations": [
+      ["leaf_hdr", "mid_left", "mid_right", "app_bundle", "side_report"],
+      ["side_report", "app_bundle", "mid_right", "mid_left", "leaf_hdr"],
+      ["mid_right", "side_report", "leaf_hdr", "app_bundle", "mid_left"]
+    ],
+    "expected_kahn_lex_order": ["leaf_hdr", "mid_left", "mid_right", "app_bundle", "side_report"],
+    "expected_digest_equality": "all action_digest and output_tree_digest values identical to dag_diamond_incremental.v1_cold_run"
+  },
+  "dag_cycle_detection": {
+    "expectation_source": "hand_derived_spec",
+    "discriminator": "D-04",
+    "cycle_3node": {
+      "tasks_edges_depends_on": {
+        "t_ok": [],
+        "t_b": ["t_c"],
+        "t_c": ["t_a"],
+        "t_a": ["t_b"]
+      },
+      "expected_exit_code": 2,
+      "expected_error_code": "ERR_TASK_CYCLE",
+      "expected_canonical_witness": ["t_a", "t_b", "t_c", "t_a"],
+      "permutation_invariant_across_all_24_orders": true
+    },
+    "cycle_self_loop": {
+      "tasks_edges_depends_on": {
+        "t_self": ["t_self"]
+      },
+      "expected_exit_code": 2,
+      "expected_error_code": "ERR_TASK_CYCLE",
+      "expected_canonical_witness": ["t_self", "t_self"]
+    },
+    "cycle_multi_branch": {
+      "note": "Pins ascending iterative (node, next_neighbor_idx) DFS discipline: ascending yields [m_a, m_b, m_a], whereas reversed neighbor stack yields [m_a, m_c, m_a]",
+      "tasks_edges_depends_on": {
+        "m_a": ["m_b", "m_c"],
+        "m_b": ["m_a"],
+        "m_c": ["m_a"]
+      },
+      "expected_exit_code": 2,
+      "expected_error_code": "ERR_TASK_CYCLE",
+      "expected_canonical_witness": ["m_a", "m_b", "m_a"],
+      "mutant_descending_dfs_witness": ["m_a", "m_c", "m_a"]
+    }
+  },
+  "audit_hermetic": {
+    "expectation_source": "hand_derived_spec",
+    "discriminator": "D-05",
+    "hermetic_clean": {
+      "command": "audit-hermetic",
+      "base_fixture": "dag_diamond_incremental",
+      "expected_exit_code": 0,
+      "expected_verdict": "hermetic_ok"
+    },
+    "undeclared_input_hard_fail": {
+      "command": "audit-hermetic",
+      "workspace_files": {
+        "src/declared.txt": "base\n",
+        "src/ambient_extra.txt": "ambient-extra\n"
+      },
+      "task": {
+        "id": "t_hard_leak",
+        "deps": [],
+        "inputs": ["src/declared.txt"],
+        "outputs": ["out/x.txt"],
+        "env": {},
+        "argv": ["builtin:concat", "--in", "src/declared.txt", "--in", "src/ambient_extra.txt", "--out", "out/x.txt"]
+      },
+      "expected_pass1_outcome": "Err(NotFound)",
+      "expected_pass3_outcome": "Ok",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_UNDECLARED_INPUT"
+    },
+    "undeclared_input_silent_drift": {
+      "command": "audit-hermetic",
+      "workspace_files": {
+        "src/declared.txt": "base\n",
+        "src/ambient_opt.txt": "ambient-extra\n"
+      },
+      "task": {
+        "id": "t_silent_leak",
+        "deps": [],
+        "inputs": ["src/declared.txt"],
+        "outputs": ["out/x.txt"],
+        "env": {},
+        "argv": ["builtin:concat", "--in", "src/declared.txt", "--in-if-exists", "src/ambient_opt.txt", "--out", "out/x.txt"]
+      },
+      "expected_clean_blob_digest": "6b75d16dd616c54dc4d7065d8048728f5199def435e3f420aaceb14453121ce3",
+      "expected_full_blob_digest": "b4bb902b501874e3cf763749004bfd4494dd0c8448cdabebaff1e7aa6ba32acd",
+      "expected_clean_tree_digest": "cebeeb15efc9da49143cc3181eb878c93938b4dcee31e2ea4da5c754ebd12fc7",
+      "expected_full_tree_digest": "f781e556edb7f90f52ea1083fda647f870612f55245f1ef612e779f53272c467",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_UNDECLARED_INPUT"
+    },
+    "undeclared_grandparent_output": {
+      "command": "audit-hermetic",
+      "note": "g_c declares dep g_b only, not g_a, yet reads g_a's out/a.txt; Pass 3 all-prior-Pass-1-outputs overlay catches this as ERR_UNDECLARED_INPUT even on a fresh workspace",
+      "workspace_files": {
+        "src/a.txt": "A\n"
+      },
+      "manifest": {
+        "schema": "mtc.manifest.v1",
+        "tasks": [
+          {
+            "id": "g_a",
+            "deps": [],
+            "inputs": ["src/a.txt"],
+            "outputs": ["out/a.txt"],
+            "env": {},
+            "argv": ["builtin:copy", "--in", "src/a.txt", "--out", "out/a.txt"]
+          },
+          {
+            "id": "g_b",
+            "deps": ["g_a"],
+            "inputs": [],
+            "outputs": ["out/b.txt"],
+            "env": {},
+            "argv": ["builtin:copy", "--in", "out/a.txt", "--out", "out/b.txt"]
+          },
+          {
+            "id": "g_c",
+            "deps": ["g_b"],
+            "inputs": [],
+            "outputs": ["out/c.txt"],
+            "env": {},
+            "argv": ["builtin:concat", "--in", "out/b.txt", "--in", "out/a.txt", "--out", "out/c.txt"]
+          }
+        ]
+      },
+      "expected_failing_task": "g_c",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_UNDECLARED_INPUT"
+    },
+    "nondet_run_nonce": {
+      "command": "audit-hermetic",
+      "workspace_files": { "src/declared.txt": "base\n" },
+      "task": {
+        "id": "t_nondet_nonce",
+        "deps": [],
+        "inputs": ["src/declared.txt"],
+        "outputs": ["out/x.txt"],
+        "env": {},
+        "argv": ["builtin:audit-nondet", "--mode", "run-nonce", "--in", "src/declared.txt", "--out", "out/x.txt"]
+      },
+      "expected_run1_blob_digest": "35a3ecc746709758c379328b91d21641b3b7d3f76a664c7dcc34f38a1c705b11",
+      "expected_run2_blob_digest": "44597804a9ea73c75019368382c8d004f313e1c8891ec1f856396b18df44e896",
+      "expected_run1_tree_digest": "fc5c21dbebc8d4ecf9e7dcbd55970868241ec7c67f08e2e5819cc372b2666b95",
+      "expected_run2_tree_digest": "5f0b5a92b4141f0d12efa637628bc5d5ff062d4d422396922d3fd409d6000a86",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_NONDETERMINISTIC_ACTION"
+    },
+    "nondet_sandbox_path": {
+      "command": "audit-hermetic",
+      "workspace_files": { "src/declared.txt": "base\n" },
+      "task": {
+        "id": "t_nondet_path",
+        "deps": [],
+        "inputs": ["src/declared.txt"],
+        "outputs": ["out/x.txt"],
+        "env": {},
+        "argv": ["builtin:audit-nondet", "--mode", "sandbox-path", "--in", "src/declared.txt", "--out", "out/x.txt"]
+      },
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_NONDETERMINISTIC_ACTION"
+    },
+    "ambient_env_not_inherited": {
+      "command": "run",
+      "note": "Direct run verifies host ambient environment variables are never visible to builtins and surfaces ERR_MISSING_ENV directly",
+      "host_ambient_env": { "AMBIENT_ONLY": "should-never-leak" },
+      "workspace_files": { "src/tpl.txt": "val=@@X@@\n" },
+      "task": {
+        "id": "t_env_iso",
+        "deps": [],
+        "inputs": ["src/tpl.txt"],
+        "outputs": ["out/r.txt"],
+        "env": {},
+        "argv": ["builtin:replace", "--in", "src/tpl.txt", "--out", "out/r.txt", "--from", "@@X@@", "--to-env", "AMBIENT_ONLY"]
+      },
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_MISSING_ENV"
+    },
+    "ambient_env_not_inherited_audit": {
+      "command": "audit-hermetic",
+      "note": "Under audit-hermetic, Pass 1 and Pass 3 both fail with ERR_MISSING_ENV, triggering rule 5 ActionFailed -> ERR_ACTION_FAILED while preserving pass1_code=ERR_MISSING_ENV in JSON diagnostics",
+      "host_ambient_env": { "AMBIENT_ONLY": "should-never-leak" },
+      "workspace_files": { "src/tpl.txt": "val=@@X@@\n" },
+      "task": {
+        "id": "t_env_iso",
+        "deps": [],
+        "inputs": ["src/tpl.txt"],
+        "outputs": ["out/r.txt"],
+        "env": {},
+        "argv": ["builtin:replace", "--in", "src/tpl.txt", "--out", "out/r.txt", "--from", "@@X@@", "--to-env", "AMBIENT_ONLY"]
+      },
+      "expected_pass1_error": "ERR_MISSING_ENV",
+      "expected_pass3_error": "ERR_MISSING_ENV",
+      "expected_verdict": "action_failed",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_ACTION_FAILED"
+    }
+  },
+  "cas_integrity": {
+    "expectation_source": "hand_derived_spec",
+    "discriminators": ["D-06", "D-07"],
+    "atomic_dedup_and_clean_verify": {
+      "command": "merkle-task-cas verify-cas --cas <cas> --json",
+      "expected_exit_code": 0,
+      "expected_tmp_leftovers": 0
+    },
+    "tamper_blob_1bit": {
+      "target_blob_digest": "5170bcf7a3ca9a690d03d42bf4e46f4b8e4ba882edb40fcd54804d5168cc968a",
+      "mutation": "XOR byte 0 with 0x01 in stored non-empty 9-byte blob objects/sha256/51/70/5170bcf7a3ca9a690d03d42bf4e46f4b8e4ba882edb40fcd54804d5168cc968a.blob",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_CAS_CORRUPT"
+    },
+    "tamper_tree_1bit": {
+      "mutation": "XOR last byte with 0x01 in one stored objects/sha256/<aa>/<bb>/<64hex>.tree",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_CAS_CORRUPT"
+    },
+    "tamper_action_1bit": {
+      "mutation": "XOR last byte with 0x01 in one stored objects/sha256/<aa>/<bb>/<64hex>.action",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_CAS_CORRUPT"
+    },
+    "tamper_receipt_1bit": {
+      "mutation": "Flip 1 bit in one stored actions/sha256/<aa>/<bb>/<64hex>.receipt across 3 variants: receipt_sha256 char XOR 0x01, ':' XOR 0x01, and lowercase hex letter XOR 0x20 (case flip); byte-exact canonical re-serialization rejects all 3 as ERR_CAS_CORRUPT (never ERR_JSON_*)",
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_CAS_CORRUPT"
+    },
+    "dangling_blob_ref": {
+      "target_blob_digest": "5170bcf7a3ca9a690d03d42bf4e46f4b8e4ba882edb40fcd54804d5168cc968a",
+      "mutation": "Delete objects/sha256/51/70/5170bcf7a3ca9a690d03d42bf4e46f4b8e4ba882edb40fcd54804d5168cc968a.blob while leaving its .tree and .receipt intact",
+      "commands": ["verify-cas", "plan", "run"],
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_CAS_CORRUPT"
+    },
+    "version_mismatch": {
+      "note": "Closes B4: engines implementing frozen MTC1 semantics reject any CAS whose VERSION file differs from exact 'MTC1\\n'",
+      "cas_version_bytes_utf8": "MTC2\n",
+      "commands": ["plan", "run", "verify-cas", "audit-hermetic"],
+      "expected_exit_code": 2,
+      "expected_error_code": "ERR_CAS_VERSION_MISMATCH"
+    },
+    "corruption_laundering_blocked": {
+      "discriminator": "D-07",
+      "note": "Closes B5: mandatory SHA-256 verify-on-read during plan and run prevents a rotten cached blob from executing downstream mid_left and writing a self-consistent poisoned receipt",
+      "base_fixture": "dag_diamond_incremental",
+      "corrupted_blob_digest": "5170bcf7a3ca9a690d03d42bf4e46f4b8e4ba882edb40fcd54804d5168cc968a",
+      "blob_mutation": "XOR byte 6 with 0x01 ('# hdr v1\\n' -> '# hdr w1\\n')",
+      "workspace_edit": { "src/left.txt": "left, edited\n" },
+      "commands": ["plan", "run"],
+      "expected_exit_code": 1,
+      "expected_error_code": "ERR_CAS_CORRUPT",
+      "expected_mid_left_receipt_written": false,
+      "expected_mid_left_action_digest": "fd54e85331b63349c89a0c37208c5fc8136a37a98c8cac9805d5a7015d21cd03",
+      "truth_mid_left_output_tree_digest": "f9382f14fa7a76619ffa418a304232301167f94857ba558e9a2257c1a124b0b9",
+      "mutant_laundered_mid_left_output_tree_digest": "67c5928b846dc6f20240defbb28741800e54eebc470801c55cea9e7d1db6d661"
+    }
+  },
+  "security_refusals": {
+    "expectation_source": "hand_derived_spec",
+    "cases": [
+      { "id": "path_parent_escape", "path": "../etc/passwd", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
+      { "id": "path_nested_parent", "path": "src/../../etc/passwd", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
+      { "id": "path_absolute", "path": "/etc/passwd", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
+      { "id": "path_nul_byte", "path": "src/a\u0000b.txt", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
+      { "id": "path_backslash", "path": "src\\a.txt", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
+      { "id": "path_empty_segment", "path": "src//a.txt", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
+      { "id": "path_trailing_slash", "path": "src/", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
+      { "id": "path_in_cas", "path": ".mtc-cas/VERSION", "expected_exit_code": 2, "expected_error_code": "ERR_PATH_IN_CAS" },
+      { "id": "case_alias_path_in_cas", "path": ".MTC-CAS/VERSION", "expected_exit_code": 2, "expected_error_code": "ERR_PATH_IN_CAS" },
+      { "id": "non_ascii_nfc_nfd_path", "inputs": ["src/caf\u00e9.txt", "src/cafe\u0301.txt"], "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
+      { "id": "reserved_git_hook_output", "task_a_outputs": [".git/hooks/pre-commit"], "expected_exit_code": 2, "expected_error_code": "ERR_RESERVED_PATH" },
+      { "id": "reserved_git_config_case_output", "task_a_outputs": [".GIT/config"], "expected_exit_code": 2, "expected_error_code": "ERR_RESERVED_PATH" },
+      { "id": "reserved_git_nested_input", "path": "sub/.Git/config", "expected_exit_code": 2, "expected_error_code": "ERR_RESERVED_PATH" },
+      { "id": "symlink_escaping_root", "setup": "ln -s /etc/hosts src/link.txt", "expected_exit_code": 2, "expected_error_code": "ERR_SYMLINK_FORBIDDEN" },
+      { "id": "symlink_internal_refused", "setup": "ln -s a.txt src/link.txt", "expected_exit_code": 2, "expected_error_code": "ERR_SYMLINK_FORBIDDEN" },
+      { "id": "fifo_input", "setup": "mkfifo src/pipe.fifo", "expected_exit_code": 2, "expected_error_code": "ERR_SPECIAL_FILE_FORBIDDEN" },
+      { "id": "input_is_directory", "setup": "mkdir -p src/adir", "inputs": ["src/adir"], "expected_exit_code": 2, "expected_error_code": "ERR_INPUT_IS_DIRECTORY" },
+      { "id": "duplicate_input_path", "inputs": ["src/a.txt", "src/a.txt"], "expected_exit_code": 2, "expected_error_code": "ERR_DUPLICATE_PATH" },
+      { "id": "case_alias_duplicate_input", "inputs": ["src/File.txt", "src/file.txt"], "expected_exit_code": 2, "expected_error_code": "ERR_DUPLICATE_PATH" },
+      { "id": "overlapping_outputs", "task_a_outputs": ["out/shared.txt"], "task_b_outputs": ["out/shared.txt"], "expected_exit_code": 2, "expected_error_code": "ERR_OVERLAPPING_OUTPUT" },
+      { "id": "case_alias_overlapping_outputs", "task_a_outputs": ["out/Report.txt"], "task_b_outputs": ["out/report.txt"], "expected_exit_code": 2, "expected_error_code": "ERR_OVERLAPPING_OUTPUT" },
+      { "id": "prefix_conflict_outputs", "task_a_outputs": ["out/x"], "task_b_outputs": ["out/x/y.txt"], "expected_exit_code": 2, "expected_error_code": "ERR_OVERLAPPING_OUTPUT" },
+      { "id": "path_conflict_input_prefix", "inputs": ["src/a", "src/a/b"], "expected_exit_code": 2, "expected_error_code": "ERR_PATH_CONFLICT" },
+      { "id": "generated_in_inputs", "task_a_outputs": ["out/hdr.txt"], "task_b_inputs": ["out/hdr.txt"], "expected_exit_code": 2, "expected_error_code": "ERR_GENERATED_PATH_IN_INPUTS" },
+      { "id": "case_alias_generated_in_inputs", "task_a_outputs": ["gen/Config.h"], "task_b_inputs": ["gen/config.h"], "expected_exit_code": 2, "expected_error_code": "ERR_GENERATED_PATH_IN_INPUTS" },
+      { "id": "unknown_action_shell_rce", "argv": ["/bin/sh", "-c", "id"], "expected_exit_code": 2, "expected_error_code": "ERR_UNKNOWN_ACTION" },
+      { "id": "invalid_builtin_argv_empty_from", "argv": ["builtin:replace", "--in", "src/a.txt", "--out", "out/b.txt", "--from", "", "--to", "x"], "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_ARGV" },
+      { "id": "json_duplicate_key", "raw_json": "{\"schema\":\"mtc.manifest.v1\",\"schema\":\"mtc.manifest.v1\",\"tasks\":[]}", "expected_exit_code": 2, "expected_error_code": "ERR_JSON_DUPLICATE_KEY" },
+      { "id": "json_duplicate_key_escaped", "raw_json": "{\"schema\":\"mtc.manifest.v1\",\"sch\\u0065ma\":\"mtc.manifest.v1\",\"tasks\":[]}", "expected_exit_code": 2, "expected_error_code": "ERR_JSON_DUPLICATE_KEY" },
+      { "id": "json_depth_33", "description": "33 nested JSON arrays exceeding MAX_JSON_DEPTH=32", "expected_exit_code": 2, "expected_error_code": "ERR_JSON_DEPTH_LIMIT" },
+      { "id": "resource_cap_oversize_file", "description": "Declared input file of 16 MiB + 1 byte exceeding MAX_FILE_BYTES", "expected_exit_code": 2, "expected_error_code": "ERR_RESOURCE_LIMIT" }
+    ]
+  }
+}

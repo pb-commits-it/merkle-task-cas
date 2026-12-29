@@ -1,1 +1,33 @@
 #![forbid(unsafe_code)]
+
+#[cfg(all(feature = "mutants", not(debug_assertions)))]
+compile_error!("feature \"mutants\" is forbidden in release builds");
+
+pub mod action;
+pub mod cas;
+pub mod cli;
+pub mod dag;
+pub mod engine;
+pub mod error;
+pub mod json;
+pub mod limits;
+pub mod manifest;
+pub mod merkle;
+pub mod path;
+pub mod sha256;
+
+pub use crate::cas::{CasState, CasStore, CasVerifyReport, CorruptEntry, PutStatus, verify_cas};
+pub use crate::dag::topo_sort_lex;
+pub use crate::engine::{
+    AuditPassOutcome, AuditVerdict, PlanStatus, RunOptions, RunStatus, TaskPlanEntry, TaskRunEntry,
+    audit_hermetic, classify_audit_passes, plan_dag, run_dag,
+};
+pub use crate::error::{ErrorCode, ExitCode, MtcError};
+pub use crate::limits::ResourceLimits;
+pub use crate::manifest::{
+    AuditNondetMode, ConcatInput, CountBytesMode, Manifest, ParsedBuiltin, ReplaceTarget, TaskSpec,
+    parse_builtin_argv, parse_manifest, parse_manifest_with_cas,
+};
+pub use crate::merkle::{ModeTag, Receipt, TreeEntry};
+pub use crate::path::RelPath;
+pub use crate::sha256::{Digest, Sha256};

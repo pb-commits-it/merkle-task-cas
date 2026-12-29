@@ -1,9 +1,14 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use merkle_task_cas::action::{
     ActionContext, execute_builtin, stage_cas_blob_by_copy, verify_sandbox_outputs,
@@ -15,15 +20,16 @@ use merkle_task_cas::json::{self, JsonValue};
 use merkle_task_cas::limits::ResourceLimits;
 use merkle_task_cas::manifest::{parse_builtin_argv, parse_manifest};
 use merkle_task_cas::merkle::{
-    ModeTag, Receipt, build_tree_hierarchy, compute_receipt_sha256, encode_action_preimage,
-    encode_receipt_json, hash_blob_bytes,
+    ModeTag, Receipt, TreeEntry, build_tree_hierarchy, compute_receipt_sha256,
+    decode_action_strict, encode_action_preimage, encode_receipt_json, encode_tree_entries,
+    hash_blob_bytes,
 };
 use merkle_task_cas::path::RelPath;
 use merkle_task_cas::sha256::{Digest, Sha256};
 
 use common::{
-    get_arr, get_str, get_u64, get_val, load_fixtures, parse_json_bytes, run_cli, temp_dir,
-    write_file, write_ws_files,
+    bin_path, get_arr, get_str, get_u64, get_val, load_fixtures, parse_json_bytes, run_cli,
+    temp_dir, write_file, write_ws_files,
 };
 
 fn blob_path(cas_root: &std::path::Path, hex: &str) -> PathBuf {
@@ -986,10 +992,9 @@ fn f4_dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
     )
     .unwrap();
 
-    // 1. Simulated interrupted init: empty tmp/ + interrupted version-*.tmp without VERSION
+    // 1a. Simulated interrupted init with empty tmp/ without VERSION -> Uninitialized
     let cas_dir = temp_dir("mtc-f4-cas");
     fs::create_dir(cas_dir.path().join("tmp")).unwrap();
-    fs::write(cas_dir.path().join("tmp/version-99999-1.tmp"), b"MTC1\n").unwrap();
     let cas = CasStore::open(cas_dir.path());
 
     // check_version_readonly treats it as Uninitialized (NOT false corruption)
@@ -1012,6 +1017,28 @@ fn f4_dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
     let rep_clean = verify_cas(&cas, &limits).expect("clean verify");
     assert!(rep_clean.is_ok());
     assert_eq!(rep_clean.tmp_leftovers, 0);
+
+    // 1b. Simulated interrupted/live version-*.tmp without VERSION: treated as Uninitialized,
+    // and run MUST NOT delete another process's tmp/version-*.tmp (B2(b)), while still succeeding
+    // and reporting tmp_leftovers cleanly without branding intact CAS corrupt.
+    let cas_ver_tmp = temp_dir("mtc-f4-vertmp-cas");
+    fs::create_dir(cas_ver_tmp.path().join("tmp")).unwrap();
+    let foreign_tmp = cas_ver_tmp.path().join("tmp/version-99999-1.tmp");
+    fs::write(&foreign_tmp, b"MTC1\n").unwrap();
+    let cas_vt = CasStore::open(cas_ver_tmp.path());
+    assert_eq!(
+        cas_vt.check_version_readonly().unwrap(),
+        CasState::Uninitialized
+    );
+    let r_vt = run_dag(ws.path(), &cas_vt, &manifest, RunOptions::default()).expect("run init");
+    assert_eq!(r_vt[0].status, RunStatus::Executed);
+    assert!(
+        foreign_tmp.exists(),
+        "B2(b): initializer must never delete another process's version-*.tmp"
+    );
+    let rep_vt = verify_cas(&cas_vt, &limits).expect("verify with foreign version tmp");
+    assert!(rep_vt.is_ok());
+    assert_eq!(rep_vt.tmp_leftovers, 1);
 
     // 2. Stale tmp/ entry unrelated to committed objects is reported cleanly without falsely
     // branding the intact CAS corrupt!
@@ -1498,5 +1525,659 @@ fn cas_no_cache_nondeterministic_receipt_conflict_and_uninitialized_verify_cas()
     )
     .expect_err("second --no-cache run with different output must fail nondet");
     assert_eq!(err.code, ErrorCode::NonDeterministicAction);
+    assert_eq!(err.exit_code().as_u8(), 1);
+}
+
+fn build_multi_task_manifest_json(prefix: &str, count: usize) -> String {
+    let mut tasks = Vec::with_capacity(count);
+    for i in 0..count {
+        let in_rel = format!("src/{prefix}_{i:03}.txt");
+        let out_rel = format!("out/{prefix}_{i:03}.txt");
+        let mut t = BTreeMap::new();
+        t.insert(
+            "id".to_owned(),
+            JsonValue::String(format!("{prefix}_{i:03}")),
+        );
+        t.insert("deps".to_owned(), JsonValue::Array(Vec::new()));
+        t.insert(
+            "inputs".to_owned(),
+            JsonValue::Array(vec![JsonValue::String(in_rel.clone())]),
+        );
+        t.insert(
+            "outputs".to_owned(),
+            JsonValue::Array(vec![JsonValue::String(out_rel.clone())]),
+        );
+        t.insert("env".to_owned(), JsonValue::Object(BTreeMap::new()));
+        t.insert(
+            "argv".to_owned(),
+            JsonValue::Array(vec![
+                JsonValue::String("builtin:copy".to_owned()),
+                JsonValue::String("--in".to_owned()),
+                JsonValue::String(in_rel),
+                JsonValue::String("--out".to_owned()),
+                JsonValue::String(out_rel),
+            ]),
+        );
+        tasks.push(JsonValue::Object(t));
+    }
+    let mut root = BTreeMap::new();
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.manifest.v1".to_owned()),
+    );
+    root.insert("tasks".to_owned(), JsonValue::Array(tasks));
+    json::to_canonical_string(&JsonValue::Object(root))
+}
+
+#[test]
+fn b2a_concurrent_verify_cas_alongside_multi_task_run() {
+    let limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-b2a-ws");
+    let cas_dir = temp_dir("mtc-b2a-cas");
+    let man_dir = temp_dir("mtc-b2a-man");
+
+    // Seed workspace and initialize CAS with 1 warm-up task.
+    write_file(ws.path(), "src/seed_000.txt", b"seed\n");
+    let seed_man = man_dir.path().join("seed.json");
+    fs::write(&seed_man, build_multi_task_manifest_json("seed", 1)).unwrap();
+    let init_out = run_cli(&[
+        "run",
+        "--workspace",
+        ws.path().to_str().unwrap(),
+        "--manifest",
+        seed_man.to_str().unwrap(),
+        "--cas",
+        cas_dir.path().to_str().unwrap(),
+        "--cas-only",
+        "--json",
+    ]);
+    assert_eq!(init_out.status.code(), Some(0));
+
+    // Prepare 3 batches x 30 distinct tasks (90 tasks -> 360 newly committed CAS objects).
+    let mut batch_paths = Vec::new();
+    for batch in 0..3usize {
+        let prefix = format!("b{batch}");
+        for i in 0..30usize {
+            let payload = format!("batch={batch} task={i:03} {}\n", "x".repeat(2048));
+            write_file(
+                ws.path(),
+                &format!("src/{prefix}_{i:03}.txt"),
+                payload.as_bytes(),
+            );
+        }
+        let mp = man_dir.path().join(format!("{prefix}.json"));
+        fs::write(&mp, build_multi_task_manifest_json(&prefix, 30)).unwrap();
+        batch_paths.push(mp);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let lib_scans = Arc::new(AtomicUsize::new(0));
+    let cli_scans = Arc::new(AtomicUsize::new(0));
+
+    let stop_lib = Arc::clone(&stop);
+    let lib_scans_c = Arc::clone(&lib_scans);
+    let cas_path_lib = cas_dir.path().to_path_buf();
+    let lib_handle = thread::spawn(move || -> Vec<String> {
+        let mut errs = Vec::new();
+        let store = CasStore::open(&cas_path_lib);
+        let lim = ResourceLimits::default();
+        while !stop_lib.load(Ordering::Acquire) {
+            match verify_cas(&store, &lim) {
+                Ok(rep) => {
+                    if !rep.is_ok() {
+                        errs.push(format!("false corrupt: {:?}", rep.corrupt));
+                    }
+                }
+                Err(e) => {
+                    errs.push(format!("verify_cas error: {e}"));
+                }
+            }
+            lib_scans_c.fetch_add(1, Ordering::Relaxed);
+        }
+        errs
+    });
+
+    let stop_cli = Arc::clone(&stop);
+    let cli_scans_c = Arc::clone(&cli_scans);
+    let cas_path_cli = cas_dir.path().to_path_buf();
+    let cli_handle = thread::spawn(move || -> Vec<String> {
+        let mut errs = Vec::new();
+        let cas_arg = cas_path_cli.to_str().unwrap().to_owned();
+        while !stop_cli.load(Ordering::Acquire) {
+            let out = run_cli(&["verify-cas", "--cas", &cas_arg, "--json"]);
+            if out.status.code() != Some(0) {
+                errs.push(format!(
+                    "CLI verify-cas exited {:?}: stdout={} stderr={}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            cli_scans_c.fetch_add(1, Ordering::Relaxed);
+        }
+        errs
+    });
+
+    for mp in &batch_paths {
+        let out = run_cli(&[
+            "run",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--manifest",
+            mp.to_str().unwrap(),
+            "--cas",
+            cas_dir.path().to_str().unwrap(),
+            "--cas-only",
+            "--json",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "concurrent run batch failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    stop.store(true, Ordering::Release);
+    let lib_errs = lib_handle.join().expect("join lib verifier");
+    let cli_errs = cli_handle.join().expect("join cli verifier");
+
+    assert!(lib_scans.load(Ordering::Relaxed) >= 1);
+    assert!(cli_scans.load(Ordering::Relaxed) >= 1);
+    assert!(
+        lib_errs.is_empty(),
+        "B2(a) concurrent library verify_cas reported {} false failures (first: {})",
+        lib_errs.len(),
+        lib_errs[0]
+    );
+    assert!(
+        cli_errs.is_empty(),
+        "B2(a) concurrent CLI verify-cas reported {} false failures (first: {})",
+        cli_errs.len(),
+        cli_errs[0]
+    );
+
+    let final_rep = verify_cas(&CasStore::open(cas_dir.path()), &limits).unwrap();
+    assert!(final_rep.is_ok(), "corrupt={:?}", final_rep.corrupt);
+    assert_eq!(final_rep.receipts, 91);
+    assert_eq!(final_rep.tmp_leftovers, 0);
+}
+
+#[test]
+fn b2b_concurrent_first_run_processes_on_uninitialized_cas() {
+    let limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-b2b-ws");
+    let man_dir = temp_dir("mtc-b2b-man");
+    let cas_parent = temp_dir("mtc-b2b-cas-parent");
+
+    for i in 0..8usize {
+        write_file(
+            ws.path(),
+            &format!("src/init_{i:03}.txt"),
+            format!("init payload {i}\n").as_bytes(),
+        );
+    }
+    let mp = man_dir.path().join("manifest.json");
+    fs::write(&mp, build_multi_task_manifest_json("init", 8)).unwrap();
+
+    // 5 rounds x 8 simultaneous processes racing on a fresh uninitialized CAS.
+    // Rounds 0..3 race on a non-existent CAS directory (--cas-only);
+    // Rounds 3..5 race on an existing empty CAS directory (with full workspace materialization).
+    for round in 0..5usize {
+        let cas_path = cas_parent.path().join(format!("fresh-cas-{round}"));
+        if round >= 3 {
+            fs::create_dir(&cas_path).unwrap();
+        }
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let b = Arc::clone(&barrier);
+            let ws_arg = ws.path().to_str().unwrap().to_owned();
+            let mp_arg = mp.to_str().unwrap().to_owned();
+            let cas_arg = cas_path.to_str().unwrap().to_owned();
+            let cas_only = round < 3;
+            handles.push(thread::spawn(move || {
+                b.wait();
+                if cas_only {
+                    run_cli(&[
+                        "run",
+                        "--workspace",
+                        &ws_arg,
+                        "--manifest",
+                        &mp_arg,
+                        "--cas",
+                        &cas_arg,
+                        "--cas-only",
+                        "--json",
+                    ])
+                } else {
+                    run_cli(&[
+                        "run",
+                        "--workspace",
+                        &ws_arg,
+                        "--manifest",
+                        &mp_arg,
+                        "--cas",
+                        &cas_arg,
+                        "--json",
+                    ])
+                }
+            }));
+        }
+
+        let mut failures = Vec::new();
+        for (idx, h) in handles.into_iter().enumerate() {
+            let out = h.join().expect("join racing run worker");
+            if out.status.code() != Some(0) {
+                failures.push(format!(
+                    "round={round} worker={idx} exit={:?} stderr={}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "B2(b) concurrent first-run race failed ({}/{}): {}",
+            failures.len(),
+            workers,
+            failures.join("; ")
+        );
+
+        let rep = verify_cas(&CasStore::open(&cas_path), &limits).expect("final verify-cas");
+        assert!(rep.is_ok(), "round={round} corrupt={:?}", rep.corrupt);
+        assert_eq!(rep.receipts, 8);
+        assert_eq!(rep.tmp_leftovers, 0);
+    }
+}
+
+#[test]
+fn n7_max_action_bytes_exact_boundary_and_replace_literal_golden() {
+    let default_limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-n7-ws");
+    let cas_dir = temp_dir("mtc-n7-cas");
+    write_file(ws.path(), "src/a.txt", b"hello\n");
+
+    let manifest = parse_manifest(
+        br#"{
+          "schema": "mtc.manifest.v1",
+          "tasks": [{
+            "id": "t_bound",
+            "deps": [],
+            "inputs": ["src/a.txt"],
+            "outputs": ["out/a.txt"],
+            "env": {"K": "V"},
+            "argv": ["builtin:copy", "--in", "src/a.txt", "--out", "out/a.txt"]
+          }]
+        }"#,
+        &default_limits,
+    )
+    .unwrap();
+
+    let mut in_map = BTreeMap::new();
+    in_map.insert(
+        RelPath::parse("src/a.txt").unwrap(),
+        (ModeTag::RegularFile, hash_blob_bytes(b"hello\n")),
+    );
+    let in_tree = build_tree_hierarchy(&in_map, &default_limits)
+        .unwrap()
+        .root_digest;
+    let task = &manifest.tasks[0];
+    let exact_preimage = encode_action_preimage(
+        &task.id,
+        &task.argv,
+        &task.env,
+        in_tree,
+        &BTreeMap::new(),
+        &task.outputs,
+        &default_limits,
+    )
+    .unwrap();
+    let exact_len = exact_preimage.len();
+
+    // 1. Exact boundary len == cap MUST be accepted on BOTH write and read.
+    let limits_eq = ResourceLimits {
+        max_action_bytes: exact_len,
+        ..ResourceLimits::default()
+    };
+    let encoded_eq = encode_action_preimage(
+        &task.id,
+        &task.argv,
+        &task.env,
+        in_tree,
+        &BTreeMap::new(),
+        &task.outputs,
+        &limits_eq,
+    )
+    .expect("len == cap must succeed on encode");
+    assert_eq!(encoded_eq.len(), exact_len);
+    assert!(decode_action_strict(&encoded_eq, &limits_eq).is_ok());
+
+    let cas = CasStore::open(cas_dir.path());
+    let cold = run_dag(
+        ws.path(),
+        &cas,
+        &manifest,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: limits_eq.clone(),
+        },
+    )
+    .expect("cold run at exact len == cap must succeed");
+    assert_eq!(cold[0].status, RunStatus::Executed);
+
+    let p_eq = plan_dag(ws.path(), &cas, &manifest, &limits_eq)
+        .expect("plan at exact len == cap must succeed");
+    assert!(matches!(p_eq[0].status, PlanStatus::CacheHit { .. }));
+
+    let warm_eq = run_dag(
+        ws.path(),
+        &cas,
+        &manifest,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: limits_eq.clone(),
+        },
+    )
+    .expect("warm run at exact len == cap must succeed");
+    assert_eq!(warm_eq[0].status, RunStatus::CacheHit);
+
+    let rep_eq = verify_cas(&cas, &limits_eq).expect("verify-cas at len == cap");
+    assert!(rep_eq.is_ok());
+    assert_eq!(rep_eq.actions, 1);
+
+    // 2. Exact boundary len == cap + 1 MUST be refused on BOTH write (ERR_RESOURCE_LIMIT, exit 2)
+    // and read (ERR_CAS_CORRUPT, exit 1).
+    let limits_over = ResourceLimits {
+        max_action_bytes: exact_len - 1,
+        ..ResourceLimits::default()
+    };
+    let enc_err = encode_action_preimage(
+        &task.id,
+        &task.argv,
+        &task.env,
+        in_tree,
+        &BTreeMap::new(),
+        &task.outputs,
+        &limits_over,
+    )
+    .expect_err("len == cap + 1 must fail on encode");
+    assert_eq!(enc_err.code, ErrorCode::ResourceLimit);
+    assert_eq!(enc_err.exit_code().as_u8(), 2);
+
+    let dec_err = decode_action_strict(&encoded_eq, &limits_over)
+        .expect_err("len == cap + 1 must fail on decode");
+    assert_eq!(dec_err.code, ErrorCode::CasCorrupt);
+    assert_eq!(dec_err.exit_code().as_u8(), 1);
+
+    let fresh_cas_dir = temp_dir("mtc-n7-over-cas");
+    let fresh_cas = CasStore::open(fresh_cas_dir.path());
+    let write_err = run_dag(
+        ws.path(),
+        &fresh_cas,
+        &manifest,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: limits_over.clone(),
+        },
+    )
+    .expect_err("run_dag must refuse writing action with len == cap + 1");
+    assert_eq!(write_err.code, ErrorCode::ResourceLimit);
+    assert_eq!(write_err.exit_code().as_u8(), 2);
+    assert_eq!(verify_cas(&fresh_cas, &limits_over).unwrap().actions, 0);
+
+    // Direct put_action write path also enforces exact len == cap + 1 -> ERR_RESOURCE_LIMIT (exit 2).
+    let fresh_canon = fs::canonicalize(fresh_cas_dir.path()).unwrap();
+    let put_err = fresh_cas
+        .put_action(
+            &fresh_canon,
+            cold[0].action_digest,
+            &encoded_eq,
+            &limits_over,
+        )
+        .expect_err("put_action must refuse len == cap + 1");
+    assert_eq!(put_err.code, ErrorCode::ResourceLimit);
+    assert_eq!(put_err.exit_code().as_u8(), 2);
+
+    // Encoding in plan_dag enforces the same write-side cap -> ERR_RESOURCE_LIMIT (exit 2).
+    let plan_err = plan_dag(ws.path(), &cas, &manifest, &limits_over)
+        .expect_err("plan_dag must refuse encoding action with len == cap + 1");
+    assert_eq!(plan_err.code, ErrorCode::ResourceLimit);
+    assert_eq!(plan_err.exit_code().as_u8(), 2);
+
+    // CAS read paths against the already-stored exact_len action (> limits_over.max_action_bytes)
+    // all fail closed with ERR_CAS_CORRUPT (exit 1):
+    let cas_canon = fs::canonicalize(cas_dir.path()).unwrap();
+    let get_err = cas
+        .get_action_verified(&cas_canon, cold[0].action_digest, &limits_over)
+        .expect_err("get_action_verified must refuse len == cap + 1");
+    assert_eq!(get_err.code, ErrorCode::CasCorrupt);
+    assert_eq!(get_err.exit_code().as_u8(), 1);
+
+    let hit_err = cas
+        .verify_cache_hit(
+            &cas_canon,
+            cold[0].action_digest,
+            &task.outputs,
+            &limits_over,
+        )
+        .expect_err("verify_cache_hit must refuse len == cap + 1");
+    assert_eq!(hit_err.code, ErrorCode::CasCorrupt);
+    assert_eq!(hit_err.exit_code().as_u8(), 1);
+
+    let rep_over = verify_cas(&cas, &limits_over).expect("verify-cas returns report");
+    assert!(
+        !rep_over.is_ok(),
+        "verify-cas must flag len == cap + 1 action"
+    );
+
+    // 3. Golden vectors for successful `builtin:replace --to <literal>` (non-empty, empty deletion,
+    // and non-overlapping left-to-right match semantics).
+    let run_replace = |input: &[u8], from: &str, to: &str| -> Vec<u8> {
+        let sb = temp_dir("mtc-n7-rep-sb");
+        write_file(sb.path(), "in.txt", input);
+        let parsed = parse_builtin_argv(&[
+            "builtin:replace".to_owned(),
+            "--in".to_owned(),
+            "in.txt".to_owned(),
+            "--out".to_owned(),
+            "out.txt".to_owned(),
+            "--from".to_owned(),
+            from.to_owned(),
+            "--to".to_owned(),
+            to.to_owned(),
+        ])
+        .unwrap();
+        let ctx = ActionContext {
+            sandbox_root: sb.path().to_path_buf(),
+            env: BTreeMap::new(),
+            run_nonce: 1,
+            limits: default_limits.clone(),
+        };
+        execute_builtin(&parsed, &ctx).unwrap();
+        fs::read(sb.path().join("out.txt")).unwrap()
+    };
+
+    assert_eq!(
+        run_replace(b"pre-@@K@@-mid-@@K@@-post\n", "@@K@@", "LIT"),
+        b"pre-LIT-mid-LIT-post\n"
+    );
+    assert_eq!(run_replace(b"drop[x]this[x]!\n", "[x]", ""), b"dropthis!\n");
+    assert_eq!(run_replace(b"aaa", "aa", "b"), b"ba");
+}
+
+#[test]
+fn n3_dag_tree_fanout_amplification_bounded_by_declared_outputs() {
+    let limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-n3-ws");
+    let cas_dir = temp_dir("mtc-n3-cas");
+    let man_dir = temp_dir("mtc-n3-man");
+    write_file(ws.path(), "src/a.txt", b"x\n");
+    let raw_manifest = br#"{
+      "schema": "mtc.manifest.v1",
+      "tasks": [{
+        "id": "t_single",
+        "deps": [],
+        "inputs": ["src/a.txt"],
+        "outputs": ["out/a.txt"],
+        "env": {},
+        "argv": ["builtin:copy", "--in", "src/a.txt", "--out", "out/a.txt"]
+      }]
+    }"#;
+    let mp = man_dir.path().join("manifest.json");
+    fs::write(&mp, raw_manifest).unwrap();
+
+    let manifest = parse_manifest(raw_manifest, &limits).unwrap();
+    let cas = CasStore::open(cas_dir.path());
+    let cold = run_dag(ws.path(), &cas, &manifest, RunOptions::default()).unwrap();
+    let action_digest = cold[0].action_digest;
+    let leaf_blob = hash_blob_bytes(b"x\n");
+    let canon = fs::canonicalize(cas_dir.path()).unwrap();
+
+    // Craft a 22-level binary DAG-tree (23 tiny .tree objects expanding to 2^23 = 8,388,608 leaves!).
+    let bottom_bytes = encode_tree_entries(
+        &[
+            TreeEntry {
+                name: "f0".to_owned(),
+                mode_tag: ModeTag::RegularFile,
+                child_digest: leaf_blob,
+            },
+            TreeEntry {
+                name: "f1".to_owned(),
+                mode_tag: ModeTag::RegularFile,
+                child_digest: leaf_blob,
+            },
+        ],
+        &limits,
+    )
+    .unwrap();
+    let mut cur_digest = Sha256::digest(&bottom_bytes);
+    cas.put_tree(&canon, cur_digest, &bottom_bytes, &limits)
+        .unwrap();
+
+    for _ in 0..22 {
+        let level_bytes = encode_tree_entries(
+            &[
+                TreeEntry {
+                    name: "a".to_owned(),
+                    mode_tag: ModeTag::Directory,
+                    child_digest: cur_digest,
+                },
+                TreeEntry {
+                    name: "b".to_owned(),
+                    mode_tag: ModeTag::Directory,
+                    child_digest: cur_digest,
+                },
+            ],
+            &limits,
+        )
+        .unwrap();
+        cur_digest = Sha256::digest(&level_bytes);
+        cas.put_tree(&canon, cur_digest, &level_bytes, &limits)
+            .unwrap();
+    }
+
+    let forged_rcpt = Receipt {
+        action_digest,
+        output_tree_digest: cur_digest,
+        exit_code: 0,
+        output_file_count: 1,
+        output_total_bytes: 2,
+        receipt_sha256: compute_receipt_sha256(action_digest, cur_digest, 0, 1, 2),
+    };
+    fs::write(
+        receipt_path(&canon, &action_digest.to_hex()),
+        encode_receipt_json(&forged_rcpt),
+    )
+    .unwrap();
+
+    // Run black-box CLI `plan` under a strict 5-second watchdog so unpatched fanout fails fast.
+    let out_file = man_dir.path().join("n3-stdout.txt");
+    let err_file = man_dir.path().join("n3-stderr.txt");
+    let budget = Duration::from_secs(5);
+    let started = Instant::now();
+    let mut child = Command::new(bin_path())
+        .args([
+            "plan",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--manifest",
+            mp.to_str().unwrap(),
+            "--cas",
+            cas_dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .stdout(Stdio::from(File::create(&out_file).unwrap()))
+        .stderr(Stdio::from(File::create(&err_file).unwrap()))
+        .spawn()
+        .expect("spawn CLI for N3 DAG-tree fanout");
+
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait N3 child") {
+            break st;
+        }
+        if started.elapsed() > budget {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "N3 regression: DAG-tree fanout walk exceeded {:?} budget instead of stopping at task.outputs.len()",
+                budget
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    assert!(started.elapsed() < budget);
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(
+        get_str(&parse_json_bytes(&fs::read(&err_file).unwrap()), "code"),
+        "ERR_CAS_CORRUPT"
+    );
+
+    // Also verify run_dag fails closed immediately (< 1 s) with ERR_CAS_CORRUPT.
+    let run_start = Instant::now();
+    let err = run_dag(ws.path(), &cas, &manifest, RunOptions::default())
+        .expect_err("run_dag must reject DAG-tree fanout");
+    assert_eq!(err.code, ErrorCode::CasCorrupt);
+    assert!(run_start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn n5_walk_tree_respects_custom_limits() {
+    let default_limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-n5-ws");
+    let cas_dir = temp_dir("mtc-n5-cas");
+    write_file(ws.path(), "src/a.txt", b"ok\n");
+    let manifest = parse_manifest(
+        br#"{
+          "schema": "mtc.manifest.v1",
+          "tasks": [{
+            "id": "t_long_out",
+            "deps": [],
+            "inputs": ["src/a.txt"],
+            "outputs": ["out/longfilename.txt"],
+            "env": {},
+            "argv": ["builtin:copy", "--in", "src/a.txt", "--out", "out/longfilename.txt"]
+          }]
+        }"#,
+        &default_limits,
+    )
+    .unwrap();
+    let cas = CasStore::open(cas_dir.path());
+    run_dag(ws.path(), &cas, &manifest, RunOptions::default()).unwrap();
+
+    // `src/a.txt` is 9 bytes (<= 12), while cached output `out/longfilename.txt` is 20 bytes (> 12).
+    let tight = ResourceLimits {
+        max_path_bytes: 12,
+        ..ResourceLimits::default()
+    };
+    let err = plan_dag(ws.path(), &cas, &manifest, &tight)
+        .expect_err("N5: walk_and_verify_tree must enforce passed limits.max_path_bytes");
+    assert_eq!(err.code, ErrorCode::CasCorrupt);
     assert_eq!(err.exit_code().as_u8(), 1);
 }

@@ -10,7 +10,7 @@ use merkle_task_cas::engine::{
 use merkle_task_cas::error::ErrorCode;
 use merkle_task_cas::json::{self, JsonValue};
 use merkle_task_cas::limits::ResourceLimits;
-use merkle_task_cas::manifest::parse_manifest;
+use merkle_task_cas::manifest::{parse_manifest, parse_manifest_with_cas};
 use merkle_task_cas::merkle::hash_blob_bytes;
 use merkle_task_cas::sha256::Digest;
 
@@ -473,4 +473,86 @@ fn audit_hermetic_skips_dependents_of_failed_tasks_and_detects_cas_mismatch() {
     let v2 = audit_hermetic(ws2.path(), Some(&cas2), &m2, &limits).unwrap();
     assert_eq!(v2[0].1.as_str(), "cas_mismatch");
     assert_eq!(v2[0].1.error_code(), Some(ErrorCode::CasCorrupt));
+}
+
+#[test]
+fn n1_audit_hermetic_external_cas_does_not_exclude_dot_mtc_cas() {
+    let limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-n1-ws");
+    let ext_cas_dir = temp_dir("mtc-n1-ext-cas");
+    let man_dir = temp_dir("mtc-n1-man");
+    let mp = man_dir.path().join("manifest.json");
+
+    write_file(ws.path(), "src/declared.txt", b"base\n");
+    // Ambient file living under `.mtc-cas/` inside workspace while active `--cas` is EXTERNAL.
+    write_file(ws.path(), ".mtc-cas/ambient.txt", b"ambient-dot-mtc-cas\n");
+
+    let raw = br#"{
+      "schema": "mtc.manifest.v1",
+      "tasks": [{
+        "id": "t_ext_cas_leak",
+        "deps": [],
+        "inputs": ["src/declared.txt"],
+        "outputs": ["out/x.txt"],
+        "env": {},
+        "argv": [
+          "builtin:concat",
+          "--in", "src/declared.txt",
+          "--in-if-exists", ".mtc-cas/ambient.txt",
+          "--out", "out/x.txt"
+        ]
+      }]
+    }"#;
+    fs::write(&mp, raw).unwrap();
+
+    // 1. Black-box CLI with external --cas must NOT exclude workspace `.mtc-cas/` from Pass 3,
+    // so the undeclared ambient read MUST be caught as ERR_UNDECLARED_INPUT (exit 1).
+    let cli_out = run_cli(&[
+        "audit-hermetic",
+        "--workspace",
+        ws.path().to_str().unwrap(),
+        "--manifest",
+        mp.to_str().unwrap(),
+        "--cas",
+        ext_cas_dir.path().to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        cli_out.status.code(),
+        Some(1),
+        "N1: external --cas must detect undeclared read under .mtc-cas/; stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let aj = parse_json_bytes(&cli_out.stdout);
+    assert_eq!(get_str(&aj, "status"), "failed");
+    assert_eq!(get_str(&aj, "error_code"), "ERR_UNDECLARED_INPUT");
+    let err_j = parse_json_bytes(&cli_out.stderr);
+    assert_eq!(get_str(&err_j, "code"), "ERR_UNDECLARED_INPUT");
+
+    // 2. Library call with external CasStore matches identically.
+    let m = parse_manifest_with_cas(raw, None, &limits).expect("external CAS allows .mtc-cas path");
+    let ext_cas = CasStore::open(ext_cas_dir.path());
+    let verdicts = audit_hermetic(ws.path(), Some(&ext_cas), &m, &limits).unwrap();
+    assert_eq!(verdicts[0].1.as_str(), "undeclared_input");
+    assert_eq!(verdicts[0].1.error_code(), Some(ErrorCode::UndeclaredInput));
+
+    // 3. Custom in-workspace --cas excludes ONLY that custom dir, still catching `.mtc-cas/`.
+    let custom_cas_dir = ws.path().join("custom-cas");
+    write_file(ws.path(), "custom-cas/VERSION", b"MTC1\n");
+    let custom_out = run_cli(&[
+        "audit-hermetic",
+        "--workspace",
+        ws.path().to_str().unwrap(),
+        "--manifest",
+        mp.to_str().unwrap(),
+        "--cas",
+        custom_cas_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(custom_out.status.code(), Some(1));
+    assert_eq!(
+        get_str(&parse_json_bytes(&custom_out.stderr), "code"),
+        "ERR_UNDECLARED_INPUT"
+    );
 }

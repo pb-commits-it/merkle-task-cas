@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use merkle_task_cas::cas::CasStore;
 use merkle_task_cas::engine::{RunOptions, audit_hermetic, run_dag};
@@ -573,4 +575,90 @@ fn resource_caps_manifest_cas_and_audit_enforced_fail_closed() {
         get_str(&parse_json_bytes(&sym_out.stderr), "code"),
         "ERR_SYMLINK_FORBIDDEN"
     );
+}
+
+#[test]
+fn b1_four_mib_utf8_manifest_linear_time() {
+    // Build a ~3.93 MiB valid JSON manifest filled with 2-byte UTF-8 ('é') strings,
+    // staying strictly within MAX_JSON_STRING_BYTES (64 KiB), MAX_JSON_NODES, and
+    // MAX_MANIFEST_BYTES (4 MiB), with an unknown top-level field ("extra") so validation
+    // must reject it with ERR_UNKNOWN_FIELD (exit 2) in O(n) time (< 5 s, never quadratic).
+    let chunk = "é".repeat(32_700); // 65,400 bytes <= 65,536 MAX_JSON_STRING_BYTES
+    assert_eq!(chunk.len(), 65_400);
+    let mut raw = String::with_capacity(4_130_000);
+    raw.push_str(r#"{"schema":"mtc.manifest.v1","tasks":[],"extra":["#);
+    for i in 0..63 {
+        if i > 0 {
+            raw.push(',');
+        }
+        raw.push('"');
+        raw.push_str(&chunk);
+        raw.push('"');
+    }
+    raw.push_str("]}");
+    assert!(raw.len() > 4_000_000);
+    assert!(raw.len() <= 4 * 1024 * 1024);
+
+    let ws = temp_dir("mtc-b1-ws");
+    let md = temp_dir("mtc-b1-man");
+    let mp = md.path().join("manifest.json");
+    let out_file = md.path().join("stdout.txt");
+    let err_file = md.path().join("stderr.txt");
+    fs::write(&mp, raw.as_bytes()).unwrap();
+
+    let budget = Duration::from_secs(5);
+    let started = Instant::now();
+    let mut child = Command::new(bin_path())
+        .args([
+            "plan",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--manifest",
+            mp.to_str().unwrap(),
+            "--json",
+        ])
+        .stdout(Stdio::from(File::create(&out_file).unwrap()))
+        .stderr(Stdio::from(File::create(&err_file).unwrap()))
+        .spawn()
+        .expect("spawn CLI for B1 UTF-8 manifest");
+
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait B1 child") {
+            break st;
+        }
+        if started.elapsed() > budget {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "B1 regression: parsing {}-byte 2-byte UTF-8 manifest exceeded {:?} budget",
+                raw.len(),
+                budget
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    assert!(
+        started.elapsed() < budget,
+        "B1 CLI parse took {:?}, expected < {:?}",
+        started.elapsed(),
+        budget
+    );
+    assert_eq!(status.code(), Some(2));
+    let stderr_bytes = fs::read(&err_file).unwrap();
+    let err_j = parse_json_bytes(&stderr_bytes);
+    assert_eq!(get_str(&err_j, "code"), "ERR_UNKNOWN_FIELD");
+
+    // Also verify in-process library parse is O(n) well within budget.
+    let lib_start = Instant::now();
+    let err = parse_manifest(raw.as_bytes(), &ResourceLimits::default())
+        .expect_err("extra field must fail");
+    assert!(
+        lib_start.elapsed() < budget,
+        "B1 library parse took {:?}, expected < {:?}",
+        lib_start.elapsed(),
+        budget
+    );
+    assert_eq!(err.code, ErrorCode::UnknownField);
+    assert_eq!(err.exit_code().as_u8(), 2);
 }

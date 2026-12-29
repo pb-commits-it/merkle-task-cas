@@ -9,7 +9,7 @@ use crate::manifest::Manifest;
 /// Fails closed with `ERR_TASK_CYCLE` and a permutation-invariant canonical cycle witness
 /// `[c_min, ..., c_min]` derived via iterative ascending `(node, next_neighbor_idx)` 3-color DFS.
 pub fn topo_sort_lex(manifest: &Manifest) -> Result<Vec<String>, MtcError> {
-    topo_sort_lex_inner(manifest, false, true)
+    topo_sort_lex_inner(manifest, false, false)
 }
 
 /// D-04 controlled mutant A: skips the `order.len() < tasks.len()` check after Kahn's loop.

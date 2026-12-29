@@ -316,7 +316,7 @@ pub fn plan_dag(
     manifest: &Manifest,
     limits: &ResourceLimits,
 ) -> Result<Vec<TaskPlanEntry>, MtcError> {
-    plan_dag_inner(workspace, cas, manifest, limits, false)
+    plan_dag_inner(workspace, cas, manifest, limits, true)
 }
 
 /// D-07 controlled mutant `plan_dag`: skips `.blob` SHA-256 verification on cache hit.
@@ -414,7 +414,8 @@ fn plan_dag_inner(
                 }
                 #[cfg(not(feature = "mutants"))]
                 {
-                    cas.get_receipt_verified(c_root, action_digest, limits)?
+                    cas.verify_cache_hit(c_root, action_digest, &task.outputs, limits)?
+                        .0
                 }
             };
             cached_out_trees.insert(tid.clone(), receipt.output_tree_digest);
@@ -445,7 +446,7 @@ pub fn run_dag(
     manifest: &Manifest,
     opts: RunOptions,
 ) -> Result<Vec<TaskRunEntry>, MtcError> {
-    run_dag_inner(workspace, cas, manifest, opts, false, false)
+    run_dag_inner(workspace, cas, manifest, opts, false, true)
 }
 
 /// D-02 controlled mutant `run_dag`: encodes `dep_output_digests` as `U32(0)` in `preimage_action`.

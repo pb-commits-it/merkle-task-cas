@@ -132,7 +132,7 @@ pub fn parse(bytes: &[u8], limits: &ResourceLimits) -> Result<JsonValue, MtcErro
                         expect = Expect::ArrayValueOrEnd;
                     }
                     b'"' => {
-                        let s = parse_string(raw, &mut pos, limits.max_json_string_bytes)?;
+                        let s = parse_string(text, &mut pos, limits.max_json_string_bytes)?;
                         attach_value(JsonValue::String(s), &mut stack, &mut root)?;
                         expect = Expect::AfterValue;
                     }
@@ -194,7 +194,7 @@ pub fn parse(bytes: &[u8], limits: &ResourceLimits) -> Result<JsonValue, MtcErro
                         format!("expected object key string at offset {pos}"),
                     ));
                 }
-                let key = parse_string(raw, &mut pos, limits.max_json_string_bytes)?;
+                let key = parse_string(text, &mut pos, limits.max_json_string_bytes)?;
                 match stack.last_mut() {
                     Some(Container::Object { map, pending_key }) => {
                         if map.contains_key(&key) {
@@ -371,7 +371,8 @@ fn consume_literal(raw: &[u8], pos: &mut usize, lit: &[u8]) -> Result<(), MtcErr
     }
 }
 
-fn parse_string(raw: &[u8], pos: &mut usize, max_bytes: usize) -> Result<String, MtcError> {
+fn parse_string(text: &str, pos: &mut usize, max_bytes: usize) -> Result<String, MtcError> {
+    let raw = text.as_bytes();
     if raw.get(*pos) != Some(&b'"') {
         return Err(MtcError::new(
             ErrorCode::JsonSyntax,
@@ -454,32 +455,28 @@ fn parse_string(raw: &[u8], pos: &mut usize, max_bytes: usize) -> Result<String,
                 ));
             }
             out.push(ch);
-        } else if b < 0x80 {
-            if out.len() + 1 > max_bytes {
-                return Err(MtcError::new(
-                    ErrorCode::ResourceLimit,
-                    format!("JSON string length exceeds {max_bytes} bytes"),
-                ));
-            }
-            out.push(b as char);
-            *pos += 1;
         } else {
-            // Input was already validated as UTF-8, so decode the next UTF-8 scalar cleanly.
-            let slice = std::str::from_utf8(&raw[*pos..]).map_err(|_| {
+            // B1: Input `text` is already validated UTF-8, and valid UTF-8 multi-byte sequences
+            // never contain bytes < 0x80 (`"`, `\`, or control chars). Scan a contiguous run of
+            // literal bytes in O(n) total time and slice `text` in O(1) without re-validating EOF.
+            let start = *pos;
+            let remaining = max_bytes.saturating_sub(out.len());
+            while let Some(&c) = raw.get(*pos) {
+                if c == b'"' || c == b'\\' || c < 0x20 {
+                    break;
+                }
+                *pos += 1;
+                if *pos - start > remaining {
+                    return Err(MtcError::new(
+                        ErrorCode::ResourceLimit,
+                        format!("JSON string length exceeds {max_bytes} bytes"),
+                    ));
+                }
+            }
+            let chunk = text.get(start..*pos).ok_or_else(|| {
                 MtcError::new(ErrorCode::JsonSyntax, "invalid UTF-8 in JSON string")
             })?;
-            let ch = slice
-                .chars()
-                .next()
-                .ok_or_else(|| MtcError::new(ErrorCode::JsonSyntax, "unterminated JSON string"))?;
-            if out.len() + ch.len_utf8() > max_bytes {
-                return Err(MtcError::new(
-                    ErrorCode::ResourceLimit,
-                    format!("JSON string length exceeds {max_bytes} bytes"),
-                ));
-            }
-            out.push(ch);
-            *pos += ch.len_utf8();
+            out.push_str(chunk);
         }
     }
 

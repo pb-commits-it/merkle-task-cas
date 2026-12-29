@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use crate::error::{ErrorCode, MtcError};
 use crate::json::{self, JsonNumber, JsonValue};
 use crate::limits::ResourceLimits;
-use crate::path::{RelPath, is_reserved_component, is_valid_tree_component_lexical};
+use crate::path::{RelPath, is_reserved_component, is_valid_tree_component_lexical_with_limits};
 use crate::sha256::{Digest, Sha256};
 
 pub const TAG_BLOB: &[u8] = b"MTC1:blob\0";
@@ -167,7 +167,7 @@ pub fn encode_tree_entries(
 
     let mut prev_name: Option<&[u8]> = None;
     for entry in sorted {
-        if !is_valid_tree_component_lexical(&entry.name) {
+        if !is_valid_tree_component_lexical_with_limits(&entry.name, limits) {
             return Err(MtcError::new(
                 ErrorCode::InvalidPath,
                 format!("invalid tree component {:?}", entry.name),
@@ -418,7 +418,9 @@ pub fn decode_tree_strict(
 
     for _ in 0..count {
         let name = read_str_corrupt(bytes, &mut pos, "tree")?;
-        if !is_valid_tree_component_lexical(&name) || is_reserved_component(&name) {
+        if !is_valid_tree_component_lexical_with_limits(&name, limits)
+            || is_reserved_component(&name)
+        {
             return Err(MtcError::cas_corrupt(
                 "tree",
                 format!("invalid or reserved tree entry name {name:?}"),

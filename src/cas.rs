@@ -129,57 +129,21 @@ impl CasStore {
             )
         })?;
 
-        let version_path = canon.join("VERSION");
-        match fs::symlink_metadata(&version_path) {
-            Ok(vmeta) => {
-                if vmeta.file_type().is_symlink() {
-                    return Err(MtcError::new(
-                        ErrorCode::SymlinkForbidden,
-                        "CAS VERSION file must not be a symlink",
-                    ));
-                }
-                if !vmeta.file_type().is_file() {
-                    return Err(MtcError::new(
-                        ErrorCode::SpecialFileForbidden,
-                        "CAS VERSION entry is not a regular file",
-                    ));
-                }
-                let (mut file, fmeta) =
-                    open_regular_components_checked(&canon, &["VERSION"], ErrorCode::CasCorrupt)?;
-                let bytes = read_file_bounded(
-                    &mut file,
-                    fmeta.len(),
-                    MAX_VERSION_FILE_BYTES as u64,
-                    ErrorCode::CasVersionMismatch,
-                    ErrorCode::CasCorrupt,
-                )?;
-                if bytes.as_slice() != MTC1_VERSION_BYTES {
-                    return Err(MtcError::new(
-                        ErrorCode::CasVersionMismatch,
-                        format!(
-                            "incompatible CAS VERSION bytes (expected {:?}, found {:?})",
-                            String::from_utf8_lossy(MTC1_VERSION_BYTES),
-                            String::from_utf8_lossy(&bytes)
-                        ),
-                    ));
-                }
-                Ok(CasState::Initialized(canon))
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                if is_uninitialized_dir_without_version(&canon)? {
-                    Ok(CasState::Uninitialized)
-                } else {
-                    Err(MtcError::cas_corrupt(
-                        "VERSION",
-                        "non-empty CAS directory is missing VERSION file",
-                    ))
-                }
-            }
-            Err(e) => Err(MtcError::new(
-                ErrorCode::Io,
-                format!("failed to stat CAS VERSION: {e}"),
-            )),
+        if let Some(c) = read_and_verify_version(&canon)? {
+            return Ok(CasState::Initialized(c));
         }
+        if is_uninitialized_dir_without_version(&canon)? {
+            return Ok(CasState::Uninitialized);
+        }
+        // B2(b): Re-check VERSION once to close the check-then-scan race when a concurrent
+        // process links VERSION and creates objects/actions between our first stat and scan.
+        if let Some(c) = read_and_verify_version(&canon)? {
+            return Ok(CasState::Initialized(c));
+        }
+        Err(MtcError::cas_corrupt(
+            "VERSION",
+            "non-empty CAS directory is missing VERSION file",
+        ))
     }
 
     /// Ensures the CAS directory is initialized (crash-safely under F4) and `VERSION == b"MTC1\n"`,
@@ -246,7 +210,26 @@ impl CasStore {
                 }
                 match DirBuilder::new().mode(0o755).create(&self.root) {
                     Ok(()) => {}
-                    Err(e2) if e2.kind() == ErrorKind::AlreadyExists => {}
+                    Err(e2) if e2.kind() == ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&self.root).map_err(|e3| {
+                            MtcError::new(
+                                ErrorCode::Io,
+                                format!("failed to stat CAS root {}: {e3}", self.root.display()),
+                            )
+                        })?;
+                        if meta.file_type().is_symlink() {
+                            return Err(MtcError::new(
+                                ErrorCode::SymlinkForbidden,
+                                format!("CAS root {} must not be a symlink", self.root.display()),
+                            ));
+                        }
+                        if !meta.file_type().is_dir() {
+                            return Err(MtcError::new(
+                                ErrorCode::SpecialFileForbidden,
+                                format!("CAS root {} is not a directory", self.root.display()),
+                            ));
+                        }
+                    }
                     Err(e2) => {
                         return Err(MtcError::new(
                             ErrorCode::CasWriteFailed,
@@ -271,8 +254,9 @@ impl CasStore {
         })?;
 
         // Step A: create tmp/ first (a crash here leaves only empty tmp/, treated as uninitialized).
+        // B2(b): Never delete other processes' live tmp/version-*.tmp files; each process manages
+        // only its own uniquely-named staging file.
         let tmp_dir = ensure_parent_dirs_no_symlink(&canon, &["tmp"], 0o700)?;
-        cleanup_stale_version_temps(&tmp_dir)?;
 
         // Step B: stage VERSION via O_EXCL + sync_all + non-clobbering hard_link BEFORE objects/actions.
         let pid = std::process::id();
@@ -312,7 +296,12 @@ impl CasStore {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 guard.remove_now();
                 // Another process initialized VERSION concurrently; verify it matches MTC1\n.
-                let _ = self.check_version_readonly()?;
+                if read_and_verify_version(&canon)?.is_none() {
+                    return Err(MtcError::cas_corrupt(
+                        "VERSION",
+                        "CAS VERSION missing after concurrent initialization",
+                    ));
+                }
             }
             Err(e) => {
                 guard.remove_now();
@@ -578,8 +567,13 @@ impl CasStore {
     ) -> Result<(Receipt, TreeLeafMap), MtcError> {
         let receipt = self.get_receipt_verified(canon, action_digest, limits)?;
         let _action = self.get_action_verified(canon, action_digest, limits)?;
-        let (leaves, total_bytes) =
-            self.walk_and_verify_tree(canon, receipt.output_tree_digest, limits, true)?;
+        let (leaves, total_bytes) = self.walk_and_verify_tree_bounded(
+            canon,
+            receipt.output_tree_digest,
+            limits,
+            true,
+            declared_outputs.len(),
+        )?;
 
         let expected: BTreeSet<&RelPath> = declared_outputs.iter().collect();
         let observed: BTreeSet<&RelPath> = leaves.keys().collect();
@@ -613,8 +607,13 @@ impl CasStore {
     ) -> Result<(Receipt, TreeLeafMap), MtcError> {
         let receipt = self.get_receipt_verified(canon, action_digest, limits)?;
         let _action = self.get_action_verified(canon, action_digest, limits)?;
-        let (leaves, _) =
-            self.walk_and_verify_tree(canon, receipt.output_tree_digest, limits, false)?;
+        let (leaves, _) = self.walk_and_verify_tree_bounded(
+            canon,
+            receipt.output_tree_digest,
+            limits,
+            false,
+            declared_outputs.len(),
+        )?;
         let expected: BTreeSet<&RelPath> = declared_outputs.iter().collect();
         let observed: BTreeSet<&RelPath> = leaves.keys().collect();
         if expected != observed {
@@ -626,8 +625,8 @@ impl CasStore {
         Ok((receipt, leaves))
     }
 
-    /// Iteratively walks a `.tree` hierarchy (bounded by `max_path_depth`), verifying every tree
-    /// node, child kind, and (when `verify_blobs` is true) every referenced `.blob`.
+    /// Iteratively walks a `.tree` hierarchy (bounded by `max_path_depth` and `max_total_io_files`),
+    /// verifying every tree node, child kind, and (when `verify_blobs` is true) every referenced `.blob`.
     pub fn walk_and_verify_tree(
         &self,
         canon: &Path,
@@ -635,8 +634,30 @@ impl CasStore {
         limits: &ResourceLimits,
         verify_blobs: bool,
     ) -> Result<(TreeLeafMap, u64), MtcError> {
+        self.walk_and_verify_tree_bounded(
+            canon,
+            root_tree_digest,
+            limits,
+            verify_blobs,
+            limits.max_total_io_files,
+        )
+    }
+
+    /// Bounded iterative `.tree` walk stopping fail-closed as soon as accumulated leaves exceed
+    /// `max_leaves` (N3) and parsing leaf paths under `limits` (N5).
+    pub fn walk_and_verify_tree_bounded(
+        &self,
+        canon: &Path,
+        root_tree_digest: Digest,
+        limits: &ResourceLimits,
+        verify_blobs: bool,
+        max_leaves: usize,
+    ) -> Result<(TreeLeafMap, u64), MtcError> {
         let mut leaves: BTreeMap<RelPath, (ModeTag, Digest)> = BTreeMap::new();
         let mut total_bytes: u64 = 0;
+        let mut visited_trees: usize = 0;
+        let max_tree_nodes =
+            1usize.saturating_add(max_leaves.saturating_mul(limits.max_path_depth));
         let mut stack: Vec<(Digest, String, usize)> = vec![(root_tree_digest, String::new(), 0)];
 
         while let Some((tree_digest, prefix, depth)) = stack.pop() {
@@ -649,7 +670,22 @@ impl CasStore {
                     ),
                 ));
             }
+            visited_trees = visited_trees.saturating_add(1);
+            if visited_trees > max_tree_nodes {
+                return Err(MtcError::cas_corrupt(
+                    format!("tree:{}", root_tree_digest.to_hex()),
+                    format!(
+                        "tree fanout exceeds node bound ({max_tree_nodes}) for {max_leaves} declared outputs"
+                    ),
+                ));
+            }
             let entries = self.get_tree_verified(canon, tree_digest, limits)?;
+            if depth > 0 && entries.is_empty() {
+                return Err(MtcError::cas_corrupt(
+                    format!("tree:{}", tree_digest.to_hex()),
+                    "non-root tree object must not be empty",
+                ));
+            }
             for entry in entries {
                 let full_str = if prefix.is_empty() {
                     entry.name.clone()
@@ -658,10 +694,27 @@ impl CasStore {
                 };
                 match entry.mode_tag {
                     ModeTag::Directory => {
+                        if depth.saturating_add(1) >= limits.max_path_depth {
+                            return Err(MtcError::cas_corrupt(
+                                format!("tree:{}", tree_digest.to_hex()),
+                                format!(
+                                    "directory nesting exceeds MAX_PATH_DEPTH ({})",
+                                    limits.max_path_depth
+                                ),
+                            ));
+                        }
                         stack.push((entry.child_digest, full_str, depth + 1));
                     }
                     ModeTag::RegularFile | ModeTag::ExecutableFile => {
-                        let rel = RelPath::parse(&full_str).map_err(|_| {
+                        if leaves.len() >= max_leaves {
+                            return Err(MtcError::cas_corrupt(
+                                format!("tree:{}", root_tree_digest.to_hex()),
+                                format!(
+                                    "cached output tree leaf count exceeds declared outputs ({max_leaves})"
+                                ),
+                            ));
+                        }
+                        let rel = RelPath::parse_with_limits(&full_str, limits).map_err(|_| {
                             MtcError::cas_corrupt(
                                 format!("tree:{}", tree_digest.to_hex()),
                                 format!("invalid leaf path {full_str:?}"),
@@ -1139,99 +1192,21 @@ fn verify_cas_inner(
     let mut corrupt: BTreeSet<CorruptEntry> = BTreeSet::new();
 
     let mut valid_blobs: BTreeSet<Digest> = BTreeSet::new();
+    let mut corrupt_blobs: BTreeSet<Digest> = BTreeSet::new();
     let mut valid_trees: BTreeMap<Digest, Vec<TreeEntry>> = BTreeMap::new();
-    let mut valid_actions: BTreeSet<Digest> = BTreeSet::new();
-    let mut valid_receipts: Vec<Receipt> = Vec::new();
     let mut corrupt_trees: BTreeSet<Digest> = BTreeSet::new();
+    let mut valid_actions: BTreeSet<Digest> = BTreeSet::new();
+    let mut corrupt_actions: BTreeSet<Digest> = BTreeSet::new();
+    let mut valid_receipts: Vec<Receipt> = Vec::new();
 
     // Check dedicated sandboxes/ dir for symlinks/special files without marking intact CAS corrupt.
     check_sandboxes_dir_hygiene(canon)?;
     let tmp_leftovers = count_tmp_leftovers(canon)?;
 
-    // Walk objects/sha256/
-    let objects_root = canon.join("objects").join("sha256");
-    if let Some(files) = walk_cas_area_if_present(&objects_root)? {
-        for path in files {
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")))?;
-            total_objects = total_objects.saturating_add(1);
-            total_bytes = total_bytes.saturating_add(meta.len());
-            if total_objects > limits.max_cas_objects || total_bytes > limits.max_cas_total_bytes {
-                return Err(MtcError::new(
-                    ErrorCode::ResourceLimit,
-                    "CAS exceeds MAX_CAS_OBJECTS or MAX_CAS_TOTAL_BYTES during verify-cas",
-                ));
-            }
-            let rel_str = path
-                .strip_prefix(canon)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            let Some((digest, ext)) = parse_sharded_object_path(&objects_root, &path) else {
-                corrupt.insert(CorruptEntry {
-                    object: rel_str,
-                    reason: "unexpected or malformed object path under objects/sha256".to_owned(),
-                });
-                continue;
-            };
-            match ext.as_str() {
-                "blob" => {
-                    blobs += 1;
-                    match cas.stream_blob_verified::<std::io::Sink>(canon, digest, limits, None) {
-                        Ok(_) => {
-                            valid_blobs.insert(digest);
-                        }
-                        Err(e) if e.code == ErrorCode::CasCorrupt => {
-                            corrupt.insert(CorruptEntry {
-                                object: rel_str,
-                                reason: e.detail,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                "tree" => {
-                    trees += 1;
-                    match cas.get_tree_verified(canon, digest, limits) {
-                        Ok(entries) => {
-                            valid_trees.insert(digest, entries);
-                        }
-                        Err(e) if e.code == ErrorCode::CasCorrupt => {
-                            corrupt_trees.insert(digest);
-                            corrupt.insert(CorruptEntry {
-                                object: rel_str,
-                                reason: e.detail,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                "action" => {
-                    actions += 1;
-                    match cas.get_action_verified(canon, digest, limits) {
-                        Ok(_) => {
-                            valid_actions.insert(digest);
-                        }
-                        Err(e) if e.code == ErrorCode::CasCorrupt => {
-                            corrupt.insert(CorruptEntry {
-                                object: rel_str,
-                                reason: e.detail,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                _ => {
-                    corrupt.insert(CorruptEntry {
-                        object: rel_str,
-                        reason: format!("unknown object extension .{ext}"),
-                    });
-                }
-            }
-        }
-    }
-
-    // Walk actions/sha256/
+    // B2(a): Walk actions/sha256/ BEFORE objects/sha256/!
+    // Because `run` commits children before parents (blob -> tree -> action -> receipt), listing
+    // receipts first guarantees every child object of every listed receipt already exists on disk
+    // before we walk objects/sha256/.
     let actions_root = canon.join("actions").join("sha256");
     if let Some(files) = walk_cas_area_if_present(&actions_root)? {
         for path in files {
@@ -1299,14 +1274,117 @@ fn verify_cas_inner(
         }
     }
 
+    // Walk objects/sha256/ AFTER actions/sha256/.
+    let objects_root = canon.join("objects").join("sha256");
+    if let Some(files) = walk_cas_area_if_present(&objects_root)? {
+        for path in files {
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")))?;
+            total_objects = total_objects.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if total_objects > limits.max_cas_objects || total_bytes > limits.max_cas_total_bytes {
+                return Err(MtcError::new(
+                    ErrorCode::ResourceLimit,
+                    "CAS exceeds MAX_CAS_OBJECTS or MAX_CAS_TOTAL_BYTES during verify-cas",
+                ));
+            }
+            let rel_str = path
+                .strip_prefix(canon)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let Some((digest, ext)) = parse_sharded_object_path(&objects_root, &path) else {
+                corrupt.insert(CorruptEntry {
+                    object: rel_str,
+                    reason: "unexpected or malformed object path under objects/sha256".to_owned(),
+                });
+                continue;
+            };
+            match ext.as_str() {
+                "blob" => {
+                    blobs += 1;
+                    match cas.stream_blob_verified::<std::io::Sink>(canon, digest, limits, None) {
+                        Ok(_) => {
+                            valid_blobs.insert(digest);
+                        }
+                        Err(e) if e.code == ErrorCode::CasCorrupt => {
+                            corrupt_blobs.insert(digest);
+                            corrupt.insert(CorruptEntry {
+                                object: rel_str,
+                                reason: e.detail,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                "tree" => {
+                    trees += 1;
+                    match cas.get_tree_verified(canon, digest, limits) {
+                        Ok(entries) => {
+                            valid_trees.insert(digest, entries);
+                        }
+                        Err(e) if e.code == ErrorCode::CasCorrupt => {
+                            corrupt_trees.insert(digest);
+                            corrupt.insert(CorruptEntry {
+                                object: rel_str,
+                                reason: e.detail,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                "action" => {
+                    actions += 1;
+                    match cas.get_action_verified(canon, digest, limits) {
+                        Ok(_) => {
+                            valid_actions.insert(digest);
+                        }
+                        Err(e) if e.code == ErrorCode::CasCorrupt => {
+                            corrupt_actions.insert(digest);
+                            corrupt.insert(CorruptEntry {
+                                object: rel_str,
+                                reason: e.detail,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => {
+                    corrupt.insert(CorruptEntry {
+                        object: rel_str,
+                        reason: format!("unknown object extension .{ext}"),
+                    });
+                }
+            }
+        }
+    }
+
     // Cross-reference integrity: every valid receipt must resolve its .action, .tree, and .blob refs.
+    // B2(a): If a lookup misses in the walked maps (e.g. concurrent activity), verify that specific
+    // object directly on disk before reporting ERR_CAS_CORRUPT.
     let mut checked_trees: BTreeSet<Digest> = BTreeSet::new();
     for receipt in &valid_receipts {
         if !valid_actions.contains(&receipt.action_digest) {
-            corrupt.insert(CorruptEntry {
-                object: format!("missing-action:{}", receipt.action_digest.to_hex()),
-                reason: "receipt references missing or corrupt .action object".to_owned(),
-            });
+            let mut resolved = false;
+            if !corrupt_actions.contains(&receipt.action_digest) {
+                match cas.get_action_verified(canon, receipt.action_digest, limits) {
+                    Ok(_) => {
+                        valid_actions.insert(receipt.action_digest);
+                        actions += 1;
+                        resolved = true;
+                    }
+                    Err(e) if e.code == ErrorCode::CasCorrupt => {
+                        corrupt_actions.insert(receipt.action_digest);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !resolved {
+                corrupt.insert(CorruptEntry {
+                    object: format!("missing-action:{}", receipt.action_digest.to_hex()),
+                    reason: "receipt references missing or corrupt .action object".to_owned(),
+                });
+            }
         }
         let mut stack: Vec<(Digest, usize)> = vec![(receipt.output_tree_digest, 0)];
         while let Some((td, depth)) = stack.pop() {
@@ -1323,37 +1401,79 @@ fn verify_cas_inner(
             if corrupt_trees.contains(&td) || !checked_trees.insert(td) {
                 continue;
             }
-            let Some(entries) = valid_trees.get(&td) else {
-                corrupt.insert(CorruptEntry {
-                    object: format!("missing-tree:{}", td.to_hex()),
-                    reason: "referenced .tree object is missing from CAS".to_owned(),
-                });
+            if let std::collections::btree_map::Entry::Vacant(slot) = valid_trees.entry(td) {
+                match cas.get_tree_verified(canon, td, limits) {
+                    Ok(loaded) => {
+                        slot.insert(loaded);
+                        trees += 1;
+                    }
+                    Err(e) if e.code == ErrorCode::CasCorrupt => {
+                        corrupt_trees.insert(td);
+                        corrupt.insert(CorruptEntry {
+                            object: format!("missing-tree:{}", td.to_hex()),
+                            reason: "referenced .tree object is missing from CAS".to_owned(),
+                        });
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let Some(entries) = valid_trees.get(&td).cloned() else {
                 continue;
             };
-            for entry in entries {
+            for entry in &entries {
                 match entry.mode_tag {
                     ModeTag::Directory => {
                         stack.push((entry.child_digest, depth + 1));
                     }
                     ModeTag::RegularFile | ModeTag::ExecutableFile => {
-                        if valid_trees.contains_key(&entry.child_digest) {
+                        let child_hex = entry.child_digest.to_hex();
+                        let tree_collision = valid_trees.contains_key(&entry.child_digest)
+                            || canon
+                                .join("objects")
+                                .join("sha256")
+                                .join(&child_hex[0..2])
+                                .join(&child_hex[2..4])
+                                .join(format!("{child_hex}.tree"))
+                                .exists();
+                        if tree_collision {
                             corrupt.insert(CorruptEntry {
                                 object: format!("tree:{}", td.to_hex()),
                                 reason: format!(
                                     "file entry {:?} references a .tree object {}",
-                                    entry.name,
-                                    entry.child_digest.to_hex()
+                                    entry.name, child_hex
                                 ),
                             });
                         } else if !valid_blobs.contains(&entry.child_digest) {
-                            corrupt.insert(CorruptEntry {
-                                object: format!("missing-blob:{}", entry.child_digest.to_hex()),
-                                reason: format!(
-                                    "tree {} references missing or corrupt .blob {}",
-                                    td.to_hex(),
-                                    entry.child_digest.to_hex()
-                                ),
-                            });
+                            let mut resolved = false;
+                            if !corrupt_blobs.contains(&entry.child_digest) {
+                                match cas.stream_blob_verified::<std::io::Sink>(
+                                    canon,
+                                    entry.child_digest,
+                                    limits,
+                                    None,
+                                ) {
+                                    Ok(_) => {
+                                        valid_blobs.insert(entry.child_digest);
+                                        blobs += 1;
+                                        resolved = true;
+                                    }
+                                    Err(e) if e.code == ErrorCode::CasCorrupt => {
+                                        corrupt_blobs.insert(entry.child_digest);
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            if !resolved {
+                                corrupt.insert(CorruptEntry {
+                                    object: format!("missing-blob:{child_hex}"),
+                                    reason: format!(
+                                        "tree {} references missing or corrupt .blob {}",
+                                        td.to_hex(),
+                                        child_hex
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
@@ -1372,6 +1492,51 @@ fn verify_cas_inner(
     })
 }
 
+fn read_and_verify_version(canon: &Path) -> Result<Option<PathBuf>, MtcError> {
+    let version_path = canon.join("VERSION");
+    match fs::symlink_metadata(&version_path) {
+        Ok(vmeta) => {
+            if vmeta.file_type().is_symlink() {
+                return Err(MtcError::new(
+                    ErrorCode::SymlinkForbidden,
+                    "CAS VERSION file must not be a symlink",
+                ));
+            }
+            if !vmeta.file_type().is_file() {
+                return Err(MtcError::new(
+                    ErrorCode::SpecialFileForbidden,
+                    "CAS VERSION entry is not a regular file",
+                ));
+            }
+            let (mut file, fmeta) =
+                open_regular_components_checked(canon, &["VERSION"], ErrorCode::CasCorrupt)?;
+            let bytes = read_file_bounded(
+                &mut file,
+                fmeta.len(),
+                MAX_VERSION_FILE_BYTES as u64,
+                ErrorCode::CasVersionMismatch,
+                ErrorCode::CasCorrupt,
+            )?;
+            if bytes.as_slice() != MTC1_VERSION_BYTES {
+                return Err(MtcError::new(
+                    ErrorCode::CasVersionMismatch,
+                    format!(
+                        "incompatible CAS VERSION bytes (expected {:?}, found {:?})",
+                        String::from_utf8_lossy(MTC1_VERSION_BYTES),
+                        String::from_utf8_lossy(&bytes)
+                    ),
+                ));
+            }
+            Ok(Some(canon.to_path_buf()))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(MtcError::new(
+            ErrorCode::Io,
+            format!("failed to stat CAS VERSION: {e}"),
+        )),
+    }
+}
+
 fn is_uninitialized_dir_without_version(canon: &Path) -> Result<bool, MtcError> {
     let entries = fs::read_dir(canon).map_err(|e| {
         MtcError::new(
@@ -1383,8 +1548,13 @@ fn is_uninitialized_dir_without_version(canon: &Path) -> Result<bool, MtcError> 
         let entry = entry
             .map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir entry failed: {e}")))?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")))?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")));
+            }
+        };
         if meta.file_type().is_symlink() {
             return Err(MtcError::new(
                 ErrorCode::SymlinkForbidden,
@@ -1394,17 +1564,30 @@ fn is_uninitialized_dir_without_version(canon: &Path) -> Result<bool, MtcError> 
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if meta.file_type().is_dir() && (name_str == "tmp" || name_str == "sandboxes") {
-            // F4: empty tmp/ or sandboxes/ (or tmp/ holding only interrupted version-*.tmp)
+            // F4: empty tmp/ or sandboxes/ (or tmp/ holding only interrupted/live version-*.tmp)
             // without VERSION is uninitialized, NOT false corruption.
-            let sub = fs::read_dir(&path)
-                .map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir failed: {e}")))?;
+            let sub = match fs::read_dir(&path) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(MtcError::new(
+                        ErrorCode::Io,
+                        format!("read_dir failed: {e}"),
+                    ));
+                }
+            };
             for sub_entry in sub {
                 let sub_entry = sub_entry.map_err(|e| {
                     MtcError::new(ErrorCode::Io, format!("read_dir entry failed: {e}"))
                 })?;
                 let sub_path = sub_entry.path();
-                let sub_meta = fs::symlink_metadata(&sub_path)
-                    .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")))?;
+                let sub_meta = match fs::symlink_metadata(&sub_path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")));
+                    }
+                };
                 if sub_meta.file_type().is_symlink() {
                     return Err(MtcError::new(
                         ErrorCode::SymlinkForbidden,
@@ -1432,29 +1615,6 @@ fn is_uninitialized_dir_without_version(canon: &Path) -> Result<bool, MtcError> 
         }
     }
     Ok(true)
-}
-
-fn cleanup_stale_version_temps(tmp_dir: &Path) -> Result<(), MtcError> {
-    let entries = fs::read_dir(tmp_dir).map_err(|e| {
-        MtcError::new(
-            ErrorCode::Io,
-            format!("failed reading CAS tmp dir {}: {e}", tmp_dir.display()),
-        )
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir: {e}")))?;
-        let name = entry.file_name();
-        let s = name.to_string_lossy();
-        if s.starts_with("version-") && s.ends_with(".tmp") {
-            let p = entry.path();
-            let meta = fs::symlink_metadata(&p)
-                .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat: {e}")))?;
-            if meta.file_type().is_file() {
-                let _ = fs::remove_file(&p);
-            }
-        }
-    }
-    Ok(())
 }
 
 fn count_tmp_leftovers(canon: &Path) -> Result<usize, MtcError> {
@@ -1485,18 +1645,34 @@ fn count_tmp_leftovers(canon: &Path) -> Result<usize, MtcError> {
     let mut count = 0usize;
     let mut stack = vec![tmp_dir];
     while let Some(dir) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(MtcError::new(
+                    ErrorCode::Io,
+                    format!("read_dir tmp failed: {e}"),
+                ));
+            }
+        };
         let mut children: Vec<PathBuf> = Vec::new();
-        for entry in fs::read_dir(&dir)
-            .map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir tmp failed: {e}")))?
-        {
+        for entry in rd {
             let entry =
                 entry.map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir: {e}")))?;
             children.push(entry.path());
         }
         children.sort();
         for p in children {
-            let m = fs::symlink_metadata(&p)
-                .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat tmp entry: {e}")))?;
+            let m = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(MtcError::new(
+                        ErrorCode::Io,
+                        format!("lstat tmp entry: {e}"),
+                    ));
+                }
+            };
             if m.file_type().is_symlink() {
                 return Err(MtcError::new(
                     ErrorCode::SymlinkForbidden,

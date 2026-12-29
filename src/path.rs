@@ -106,9 +106,9 @@ impl RelPath {
         Ok(Self(s.to_owned()))
     }
 
-    /// Validates lexical path syntax AND refuses reserved VCS components (`.git`, `.hg`).
-    pub fn parse(s: &str) -> Result<Self, MtcError> {
-        let rel = Self::parse_lexical(s)?;
+    /// Validates lexical path syntax with `limits` AND refuses reserved VCS components (`.git`, `.hg`).
+    pub fn parse_with_limits(s: &str, limits: &ResourceLimits) -> Result<Self, MtcError> {
+        let rel = Self::parse_lexical_with_limits(s, limits)?;
         if rel.has_reserved_component() {
             return Err(MtcError::new(
                 ErrorCode::ReservedPath,
@@ -116,6 +116,11 @@ impl RelPath {
             ));
         }
         Ok(rel)
+    }
+
+    /// Validates lexical path syntax AND refuses reserved VCS components (`.git`, `.hg`).
+    pub fn parse(s: &str) -> Result<Self, MtcError> {
+        Self::parse_with_limits(s, &ResourceLimits::default())
     }
 
     pub fn as_str(&self) -> &str {
@@ -161,6 +166,21 @@ impl fmt::Display for RelPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Validates a single printable-ASCII tree entry component against `limits`.
+pub fn is_valid_tree_component_lexical_with_limits(name: &str, limits: &ResourceLimits) -> bool {
+    let raw = name.as_bytes();
+    if raw.is_empty()
+        || raw.len() > limits.max_component_bytes
+        || raw.len() > limits.max_path_bytes
+        || name == "."
+        || name == ".."
+    {
+        return false;
+    }
+    raw.iter()
+        .all(|&b| (0x20..=0x7E).contains(&b) && b != b'/' && b != b'\\')
 }
 
 /// Validates a single printable-ASCII tree entry component (no `/`, `\`, `.`, `..`, control, non-ASCII).
@@ -308,7 +328,13 @@ pub fn run_open_flags_self_test_fresh() -> Result<(), MtcError> {
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&link);
     match opened {
-        Err(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(ELOOP_ERRNO) => Ok(()),
+        Err(e) => Err(MtcError::new(
+            ErrorCode::Io,
+            format!(
+                "O_NOFOLLOW|O_NONBLOCK startup self-test expected ELOOP ({ELOOP_ERRNO}), got: {e}"
+            ),
+        )),
         Ok(_) => Err(MtcError::new(
             ErrorCode::Io,
             "O_NOFOLLOW|O_NONBLOCK startup self-test failed: kernel opened symlink",

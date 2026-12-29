@@ -764,15 +764,22 @@ pub fn audit_hermetic(
     verify_open_flags_self_test()?;
     let ws_canon = canonicalize_dir(workspace)?;
 
-    let mut cas_rel_exclude: Option<String> = Some(DEFAULT_CAS_REL.to_owned());
+    // N1: Match static manifest validation CAS exclusion identically (do NOT exclude `.mtc-cas`
+    // when an external `--cas` outside `--workspace` is supplied).
+    let cas_rel_exclude: Option<String> = match cas {
+        Some(c) => {
+            let cr = resolve_cas_rel_within_workspace(&ws_canon, c.root())?;
+            if let Some(ref rel) = cr {
+                validate_manifest_cas_exclusion(manifest, rel)?;
+            }
+            cr
+        }
+        None => Some(DEFAULT_CAS_REL.to_owned()),
+    };
     let mut cas_canon_opt: Option<PathBuf> = None;
     let mut sandbox_parent = std::env::temp_dir();
 
     if let Some(c) = cas {
-        if let Some(cr) = resolve_cas_rel_within_workspace(&ws_canon, c.root())? {
-            validate_manifest_cas_exclusion(manifest, &cr)?;
-            cas_rel_exclude = Some(cr);
-        }
         match c.check_version_readonly()? {
             CasState::Uninitialized => {}
             CasState::Initialized(canon) => {

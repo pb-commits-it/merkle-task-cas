@@ -1,10 +1,7 @@
 {
-  "schema": "mtc.plan-fixtures.v1",
+  "schema": "mtc.test-fixtures.v1",
   "project": "merkle-task-cas",
-  "backlog_id": "075",
-  "stage": "W-PLAN-docs-only",
-  "expectation_provenance": "HAND_DERIVED_SPEC_EXPECTATIONS",
-  "expectation_notice": "Every expected SHA-256 digest, canonical preimage, topological schedule, cycle witness, dirty set, and error code in this file is a hand-derived / specification-derived reference expectation computed directly from the MTC1 canonical wire grammar and FIPS 180-4 SHA-256 specification during the docs-only W-PLAN stage. Zero compiled product code exists yet; W-IMPL tests must assert live implementation outputs against these reference vectors.",
+  "description": "Reference test vectors derived from the MTC1 canonical wire format and FIPS 180-4 SHA-256.",
   "wire_spec_summary": {
     "integer_endianness": "unsigned_little_endian",
     "hash_algorithm": "FIPS-180-4-SHA-256",
@@ -21,7 +18,6 @@
     }
   },
   "sha256_kat": {
-    "expectation_source": "hand_derived_spec",
     "vectors": [
       {
         "id": "kat_empty",
@@ -61,7 +57,6 @@
     ]
   },
   "blobs": {
-    "expectation_source": "hand_derived_spec",
     "vectors": [
       {
         "id": "blob_empty",
@@ -98,7 +93,6 @@
     ]
   },
   "trees": {
-    "expectation_source": "hand_derived_spec",
     "vectors": [
       {
         "id": "tree_empty",
@@ -124,8 +118,6 @@
       },
       {
         "id": "tree_order_invariance",
-        "discriminator": "D-03",
-        "theorem": "Theorem-3",
         "entries_order_a": [
           { "name": "a.txt", "mode_tag": 1, "content_utf8": "alpha\n", "expected_blob_digest": "47ccb2f6b1ed8b026c87c6798940211364443751cf09e258e481acf36edba224" },
           { "name": "b.txt", "mode_tag": 1, "content_utf8": "beta\n", "expected_blob_digest": "aeda144ada28a5376d637b6b6f5b306df0a56ce022ce453c7be26b95d0974fe1" },
@@ -138,9 +130,6 @@
     ]
   },
   "action_framing": {
-    "expectation_source": "hand_derived_spec",
-    "theorem": "Theorem-1",
-    "discriminator": "D-01",
     "argv_collision_pair": {
       "task_id": "t_frame",
       "env": {},
@@ -187,9 +176,6 @@
     }
   },
   "dag_diamond_incremental": {
-    "expectation_source": "hand_derived_spec",
-    "theorems": ["Theorem-2", "Theorem-3"],
-    "discriminator": "D-02",
     "workspace_v1": {
       "src/hdr.txt": "# hdr v1\n",
       "src/left.txt": "left\n",
@@ -346,8 +332,6 @@
     }
   },
   "dag_early_cutoff": {
-    "expectation_source": "hand_derived_spec",
-    "theorem": "Theorem-2-early-cutoff",
     "workspace_v1": { "src/msg.txt": "aaaa\n" },
     "workspace_v2": { "src/msg.txt": "bbbb\n" },
     "manifest": {
@@ -402,8 +386,6 @@
     }
   },
   "dag_permutation_invariance": {
-    "expectation_source": "hand_derived_spec",
-    "theorem": "Theorem-3",
     "base_fixture": "dag_diamond_incremental",
     "task_order_permutations": [
       ["leaf_hdr", "mid_left", "mid_right", "app_bundle", "side_report"],
@@ -414,8 +396,6 @@
     "expected_digest_equality": "all action_digest and output_tree_digest values identical to dag_diamond_incremental.v1_cold_run"
   },
   "dag_cycle_detection": {
-    "expectation_source": "hand_derived_spec",
-    "discriminator": "D-04",
     "cycle_3node": {
       "tasks_edges_depends_on": {
         "t_ok": [],
@@ -450,8 +430,6 @@
     }
   },
   "audit_hermetic": {
-    "expectation_source": "hand_derived_spec",
-    "discriminator": "D-05",
     "hermetic_clean": {
       "command": "audit-hermetic",
       "base_fixture": "dag_diamond_incremental",
@@ -606,8 +584,6 @@
     }
   },
   "cas_integrity": {
-    "expectation_source": "hand_derived_spec",
-    "discriminators": ["D-06", "D-07"],
     "atomic_dedup_and_clean_verify": {
       "command": "merkle-task-cas verify-cas --cas <cas> --json",
       "expected_exit_code": 0,
@@ -642,15 +618,14 @@
       "expected_error_code": "ERR_CAS_CORRUPT"
     },
     "version_mismatch": {
-      "note": "Closes B4: engines implementing frozen MTC1 semantics reject any CAS whose VERSION file differs from exact 'MTC1\\n'",
+      "note": "MTC1 engines reject any CAS whose VERSION file differs from exact 'MTC1\\n'",
       "cas_version_bytes_utf8": "MTC2\n",
       "commands": ["plan", "run", "verify-cas", "audit-hermetic"],
       "expected_exit_code": 2,
       "expected_error_code": "ERR_CAS_VERSION_MISMATCH"
     },
     "corruption_laundering_blocked": {
-      "discriminator": "D-07",
-      "note": "Closes B5: mandatory SHA-256 verify-on-read during plan and run prevents a rotten cached blob from executing downstream mid_left and writing a self-consistent poisoned receipt",
+      "note": "Mandatory SHA-256 verify-on-read during plan and run prevents a corrupted cached blob from executing downstream mid_left and writing a self-consistent poisoned receipt",
       "base_fixture": "dag_diamond_incremental",
       "corrupted_blob_digest": "5170bcf7a3ca9a690d03d42bf4e46f4b8e4ba882edb40fcd54804d5168cc968a",
       "blob_mutation": "XOR byte 6 with 0x01 ('# hdr v1\\n' -> '# hdr w1\\n')",
@@ -665,7 +640,6 @@
     }
   },
   "security_refusals": {
-    "expectation_source": "hand_derived_spec",
     "cases": [
       { "id": "path_parent_escape", "path": "../etc/passwd", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },
       { "id": "path_nested_parent", "path": "src/../../etc/passwd", "expected_exit_code": 2, "expected_error_code": "ERR_INVALID_PATH" },

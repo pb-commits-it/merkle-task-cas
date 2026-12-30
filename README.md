@@ -78,3 +78,7 @@ cargo +1.85.0 test --offline --locked
 - Manifests are restricted to the closed `builtin:*` registry and cannot target `.git`, `.hg`, or the active `--cas` directory under ASCII case-folding.
 - **Workspace overwrite scope:** An untrusted manifest can overwrite existing regular files inside `--workspace` outside `.git`, `.hg`, and the active `--cas` (for example build scripts or project configuration files) whenever `run` materializes declared `outputs` without `--cas-only`. Output materialization walks parent components without following symlinks, refuses symlinks/directories/special files at target paths, and atomically replaces existing regular files by copying verified CAS blobs via `O_EXCL` staging + `rename` (never hard-linking CAS blobs into the workspace).
 - Residual boundaries: concurrent same-UID intermediate directory rename races inside a live `--workspace` require OS-level mount isolation; unkeyed local CAS integrity detects bit-rot, dangling refs, and partial writes while privileged same-UID full-CAS recomputation requires cryptographic receipt signing (deferred to a future generation).
+
+## License
+
+MIT. See `LICENSE`.

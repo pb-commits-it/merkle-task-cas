@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85.0"
 publish = false
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/pb-commits-it/merkle-task-cas"
+keywords = ["merkle", "cas", "dag", "deterministic", "hermetic"]
+categories = ["command-line-utilities", "development-tools::build-utils"]
 description = "Deterministic Merkle-DAG task runner, content-addressed storage (MTC1), and hermeticity auditor"
 
 [features]

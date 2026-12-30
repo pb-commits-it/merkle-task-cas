@@ -147,7 +147,7 @@ fn all_48_error_code_exit_code_pairs_in_fixtures_match_registry() {
     assert_eq!(
         pairs.len(),
         48,
-        "frozen fixtures.json must have exactly 48 error pairs"
+        "tests/fixtures.json must have exactly 48 error pairs"
     );
 
     for (code_str, expected_exit) in pairs {
@@ -294,7 +294,7 @@ fn all_31_security_refusals_from_fixtures() {
 }
 
 #[test]
-fn f2_mercurial_hg_reservation_and_lookalikes() {
+fn mercurial_hg_reservation_and_lookalikes() {
     let limits = ResourceLimits::default();
     for bad in [".hg/hgrc", ".HG/hgrc", "sub/.Hg/requires", ".hg", "a/.hG"] {
         let raw = manifest_one_task(
@@ -303,7 +303,7 @@ fn f2_mercurial_hg_reservation_and_lookalikes() {
             &["builtin:copy", "--in", "src/a.txt", "--out", bad],
         );
         let err = parse_manifest(&raw, &limits).expect_err(bad);
-        assert_eq!(err.code, ErrorCode::ReservedPath, "F2 bad path {bad}");
+        assert_eq!(err.code, ErrorCode::ReservedPath, "bad path {bad}");
         assert_eq!(err.exit_code().as_u8(), 2);
     }
 
@@ -321,7 +321,7 @@ fn f2_mercurial_hg_reservation_and_lookalikes() {
         );
         assert!(
             parse_manifest(&raw, &limits).is_ok(),
-            "F2 legal lookalike {good} must be accepted"
+            "legal lookalike {good} must be accepted"
         );
     }
 }
@@ -578,7 +578,7 @@ fn resource_caps_manifest_cas_and_audit_enforced_fail_closed() {
 }
 
 #[test]
-fn b1_four_mib_utf8_manifest_linear_time() {
+fn four_mib_utf8_manifest_parses_in_linear_time() {
     // Build a ~3.93 MiB valid JSON manifest filled with 2-byte UTF-8 ('é') strings,
     // staying strictly within MAX_JSON_STRING_BYTES (64 KiB), MAX_JSON_NODES, and
     // MAX_MANIFEST_BYTES (4 MiB), with an unknown top-level field ("extra") so validation
@@ -599,8 +599,8 @@ fn b1_four_mib_utf8_manifest_linear_time() {
     assert!(raw.len() > 4_000_000);
     assert!(raw.len() <= 4 * 1024 * 1024);
 
-    let ws = temp_dir("mtc-b1-ws");
-    let md = temp_dir("mtc-b1-man");
+    let ws = temp_dir("mtc-utf8-ws");
+    let md = temp_dir("mtc-utf8-man");
     let mp = md.path().join("manifest.json");
     let out_file = md.path().join("stdout.txt");
     let err_file = md.path().join("stderr.txt");
@@ -620,17 +620,17 @@ fn b1_four_mib_utf8_manifest_linear_time() {
         .stdout(Stdio::from(File::create(&out_file).unwrap()))
         .stderr(Stdio::from(File::create(&err_file).unwrap()))
         .spawn()
-        .expect("spawn CLI for B1 UTF-8 manifest");
+        .expect("spawn CLI for 4 MiB UTF-8 manifest");
 
     let status = loop {
-        if let Some(st) = child.try_wait().expect("try_wait B1 child") {
+        if let Some(st) = child.try_wait().expect("try_wait 4 MiB UTF-8 child") {
             break st;
         }
         if started.elapsed() > budget {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
-                "B1 regression: parsing {}-byte 2-byte UTF-8 manifest exceeded {:?} budget",
+                "UTF-8 linear-time regression: parsing {}-byte 2-byte UTF-8 manifest exceeded {:?} budget",
                 raw.len(),
                 budget
             );
@@ -640,7 +640,7 @@ fn b1_four_mib_utf8_manifest_linear_time() {
 
     assert!(
         started.elapsed() < budget,
-        "B1 CLI parse took {:?}, expected < {:?}",
+        "4 MiB UTF-8 CLI parse took {:?}, expected < {:?}",
         started.elapsed(),
         budget
     );
@@ -655,7 +655,7 @@ fn b1_four_mib_utf8_manifest_linear_time() {
         .expect_err("extra field must fail");
     assert!(
         lib_start.elapsed() < budget,
-        "B1 library parse took {:?}, expected < {:?}",
+        "4 MiB UTF-8 library parse took {:?}, expected < {:?}",
         lib_start.elapsed(),
         budget
     );

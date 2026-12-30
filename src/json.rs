@@ -456,7 +456,7 @@ fn parse_string(text: &str, pos: &mut usize, max_bytes: usize) -> Result<String,
             }
             out.push(ch);
         } else {
-            // B1: Input `text` is already validated UTF-8, and valid UTF-8 multi-byte sequences
+            // Linear-time UTF-8 scan: `text` is already validated UTF-8, and valid multi-byte sequences
             // never contain bytes < 0x80 (`"`, `\`, or control chars). Scan a contiguous run of
             // literal bytes in O(n) total time and slice `text` in O(1) without re-validating EOF.
             let start = *pos;

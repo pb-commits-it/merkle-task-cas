@@ -35,8 +35,9 @@ impl Digest {
         Some(Self(out))
     }
 
-    /// Lenient hex parser accepting uppercase or lowercase hex (used strictly by D-06 mutant).
+    /// Lenient hex parser accepting uppercase or lowercase hex (used strictly by the `mutants` lenient-receipt fault-injection variant).
     #[cfg(feature = "mutants")]
+    #[doc(hidden)]
     pub fn from_hex_lenient(s: &str) -> Option<Self> {
         let raw = s.as_bytes();
         if raw.len() != 64 {

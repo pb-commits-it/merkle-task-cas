@@ -210,8 +210,9 @@ pub fn encode_tree_entries(
     Ok(out)
 }
 
-/// D-03 controlled mutant: encodes tree entries without UTF-8 sorting.
+/// Fault-injection variant (`mutants` feature): encodes tree entries without UTF-8 sorting.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn encode_tree_entries_mutant_unsorted(entries: &[TreeEntry]) -> Vec<u8> {
     let mut out = Vec::with_capacity(TAG_TREE.len() + 4 + entries.len() * 48);
     out.extend_from_slice(TAG_TREE);
@@ -466,7 +467,7 @@ pub fn decode_tree_strict(
     Ok(entries)
 }
 
-/// Encodes canonical `MTC1:action\0` preimage, enforcing F1 `limits.max_action_bytes` on write.
+/// Encodes canonical `MTC1:action\0` preimage, enforcing `limits.max_action_bytes` on write.
 pub fn encode_action_preimage(
     task_id: &str,
     argv: &[String],
@@ -535,8 +536,9 @@ fn check_action_write_cap(len: usize, limits: &ResourceLimits) -> Result<(), Mtc
     Ok(())
 }
 
-/// D-01 controlled mutant: omits U32 length-prefixing on `argv` and `env` strings.
+/// Fault-injection variant (`mutants` feature): omits U32 length-prefixing on `argv` and `env` strings.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn encode_action_preimage_mutant_no_len_prefix(
     task_id: &str,
     argv: &[String],
@@ -575,8 +577,9 @@ pub fn encode_action_preimage_mutant_no_len_prefix(
     out
 }
 
-/// D-02 controlled mutant: encodes `dep_output_digests` as `U32(0)`.
+/// Fault-injection variant (`mutants` feature): encodes `dep_output_digests` as `U32(0)`.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn encode_action_preimage_mutant_zero_deps(
     task_id: &str,
     argv: &[String],
@@ -912,8 +915,9 @@ pub fn decode_receipt_strict(
     Ok(receipt)
 }
 
-/// D-06 diagnostic helper: lenient receipt decoder that accepts uppercase hex and skips byte-exact check.
+/// Fault-injection variant (`mutants` feature): lenient receipt decoder accepting uppercase hex and skipping byte-exact canonical re-serialization.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn decode_receipt_mutant_lenient(
     expected_action: Digest,
     bytes: &[u8],

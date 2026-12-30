@@ -140,7 +140,7 @@ fn dag_diamond_all_240_permutations_invariant() {
 }
 
 #[test]
-fn dag_cycle_detection_all_24_orders_self_loop_multi_branch_and_d04() {
+fn dag_cycle_detection_all_24_orders_self_loop_multi_branch_and_cycle_faults() {
     let fx = load_fixtures();
     let cy = get_val(&fx, "dag_cycle_detection");
 
@@ -216,17 +216,17 @@ fn dag_cycle_detection_all_24_orders_self_loop_multi_branch_and_d04() {
         assert_eq!(err.cycle.as_deref(), Some(want_mb.as_slice()));
     }
 
-    // D-04 controlled mutants
+    // Cycle fault-injection variants
     #[cfg(feature = "mutants")]
     {
         let m3 = build_cycle_manifest(&g3, &ids3);
         let partial = merkle_task_cas::dag::topo_sort_lex_mutant_skip_len_check(&m3)
-            .expect("D-04a mutant skips cycle check");
+            .expect("skip-len-check fault skips cycle check");
         assert_eq!(partial, vec!["t_ok".to_owned()]);
 
         let m_mb = build_cycle_manifest(&gmb, &ids_mb);
         let desc_err = merkle_task_cas::dag::topo_sort_lex_mutant_descending_dfs(&m_mb)
-            .expect_err("D-04b descending DFS witness");
+            .expect_err("descending-DFS fault witness");
         let want_mut: Vec<String> = get_arr(mb, "mutant_descending_dfs_witness")
             .iter()
             .map(|x| x.as_str().expect("s").to_owned())
@@ -237,7 +237,7 @@ fn dag_cycle_detection_all_24_orders_self_loop_multi_branch_and_d04() {
 }
 
 #[test]
-fn f3_directory_prefix_case_folding_rejected_statically_in_rule8() {
+fn directory_prefix_case_folding_rejected_statically_in_rule8() {
     let limits = ResourceLimits::default();
 
     // Same-task inputs: src/Sub/a.txt + src/sub/b.txt -> ERR_PATH_CONFLICT (exit 2)
@@ -252,7 +252,8 @@ fn f3_directory_prefix_case_folding_rejected_statically_in_rule8() {
         "argv": ["builtin:concat", "--in", "src/Sub/a.txt", "--in", "src/sub/b.txt", "--out", "out/u.txt"]
       }]
     }"#;
-    let err1 = parse_manifest(m1.as_bytes(), &limits).expect_err("F3 same-task must fail");
+    let err1 = parse_manifest(m1.as_bytes(), &limits)
+        .expect_err("directory-prefix case folding same-task must fail");
     assert_eq!(err1.code, ErrorCode::PathConflict);
     assert_eq!(err1.exit_code().as_u8(), 2);
 
@@ -278,13 +279,14 @@ fn f3_directory_prefix_case_folding_rejected_statically_in_rule8() {
         }
       ]
     }"#;
-    let err2 = parse_manifest(m2.as_bytes(), &limits).expect_err("F3 cross-task must fail");
+    let err2 = parse_manifest(m2.as_bytes(), &limits)
+        .expect_err("directory-prefix case folding cross-task must fail");
     assert_eq!(err2.code, ErrorCode::PathConflict);
     assert_eq!(err2.exit_code().as_u8(), 2);
 }
 
 #[test]
-fn f6_rule2_shape_only_so_rule4_reports_reserved_path_for_full_argv() {
+fn rule2_shape_only_so_rule4_reports_reserved_path_for_full_argv() {
     let limits = ResourceLimits::default();
     for reserved_out in [
         ".git/hooks/pre-commit",
@@ -309,7 +311,7 @@ fn f6_rule2_shape_only_so_rule4_reports_reserved_path_for_full_argv() {
         assert_eq!(
             err.code,
             ErrorCode::ReservedPath,
-            "F6 requires ERR_RESERVED_PATH (not ERR_INVALID_ARGV) for {reserved_out}"
+            "Rule 2 shape-only / Rule 4 path ordering requires ERR_RESERVED_PATH (not ERR_INVALID_ARGV) for {reserved_out}"
         );
         assert_eq!(err.exit_code().as_u8(), 2);
     }

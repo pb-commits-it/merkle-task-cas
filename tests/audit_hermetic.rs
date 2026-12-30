@@ -104,13 +104,13 @@ fn classify_audit_passes_is_total_over_all_32_states() {
 }
 
 #[test]
-fn audit_hermetic_all_8_fixtures_and_d05() {
+fn audit_hermetic_all_8_fixtures_and_single_pass_fault() {
     let fx = load_fixtures();
     let ah = get_val(&fx, "audit_hermetic");
     let dd = get_val(&fx, "dag_diamond_incremental");
     let limits = ResourceLimits::default();
 
-    // 1. hermetic_clean (also verifies .git, .hg (F2), .mtc-cas, declared outputs, and non-ASCII
+    // 1. hermetic_clean (also verifies .git, .hg, .mtc-cas, declared outputs, and non-ASCII
     // ambient files in workspace are cleanly excluded from Pass 3 mirror!)
     {
         let ws = temp_dir("mtc-ah-clean-ws");
@@ -187,7 +187,7 @@ fn audit_hermetic_all_8_fixtures_and_d05() {
             assert_eq!(
                 mv[0].1.as_str(),
                 "hermetic_ok",
-                "D-05 mutant misses hard leak"
+                "single-pass fault-injection variant misses hard leak"
             );
         }
     }
@@ -238,7 +238,7 @@ fn audit_hermetic_all_8_fixtures_and_d05() {
             assert_eq!(
                 mv[0].1.as_str(),
                 "hermetic_ok",
-                "D-05 mutant misses silent drift"
+                "single-pass fault-injection variant misses silent drift"
             );
         }
     }
@@ -476,11 +476,11 @@ fn audit_hermetic_skips_dependents_of_failed_tasks_and_detects_cas_mismatch() {
 }
 
 #[test]
-fn n1_audit_hermetic_external_cas_does_not_exclude_dot_mtc_cas() {
+fn audit_hermetic_external_cas_does_not_exclude_dot_mtc_cas() {
     let limits = ResourceLimits::default();
-    let ws = temp_dir("mtc-n1-ws");
-    let ext_cas_dir = temp_dir("mtc-n1-ext-cas");
-    let man_dir = temp_dir("mtc-n1-man");
+    let ws = temp_dir("mtc-extcas-ws");
+    let ext_cas_dir = temp_dir("mtc-extcas-ext-cas");
+    let man_dir = temp_dir("mtc-extcas-man");
     let mp = man_dir.path().join("manifest.json");
 
     write_file(ws.path(), "src/declared.txt", b"base\n");
@@ -520,7 +520,7 @@ fn n1_audit_hermetic_external_cas_does_not_exclude_dot_mtc_cas() {
     assert_eq!(
         cli_out.status.code(),
         Some(1),
-        "N1: external --cas must detect undeclared read under .mtc-cas/; stdout={} stderr={}",
+        "external --cas must detect undeclared read under .mtc-cas/; stdout={} stderr={}",
         String::from_utf8_lossy(&cli_out.stdout),
         String::from_utf8_lossy(&cli_out.stderr)
     );

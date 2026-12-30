@@ -44,12 +44,12 @@ impl SplitMix64 {
 
 pub fn load_fixtures() -> JsonValue {
     let raw = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures.json"))
-        .expect("read frozen tests/fixtures.json");
+        .expect("read tests/fixtures.json");
     let limits = ResourceLimits {
         max_json_nodes: 200_000,
         ..ResourceLimits::default()
     };
-    json::parse(&raw, &limits).expect("parse frozen tests/fixtures.json")
+    json::parse(&raw, &limits).expect("parse tests/fixtures.json")
 }
 
 pub fn get_obj<'a>(v: &'a JsonValue, key: &str) -> &'a BTreeMap<String, JsonValue> {

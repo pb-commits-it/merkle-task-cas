@@ -198,7 +198,7 @@ pub fn is_valid_tree_component_lexical(name: &str) -> bool {
         .all(|&b| (0x20..=0x7E).contains(&b) && b != b'/' && b != b'\\')
 }
 
-/// Reserves `.git` and `.hg` components under ASCII case-folding (Rule 4 + F2).
+/// Reserves `.git` and `.hg` components under ASCII case-folding (Rule 4).
 pub fn is_reserved_component(comp: &str) -> bool {
     comp.eq_ignore_ascii_case(".git") || comp.eq_ignore_ascii_case(".hg")
 }

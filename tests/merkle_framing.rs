@@ -40,7 +40,7 @@ fn blobs_domain_separation_and_reference_vectors() {
 }
 
 #[test]
-fn trees_nested_modes_order_invariance_and_d03() {
+fn trees_nested_modes_order_invariance_and_unsorted_tree_fault() {
     let fx = load_fixtures();
     let limits = ResourceLimits::default();
     let trees = get_arr(get_val(&fx, "trees"), "vectors");
@@ -93,7 +93,7 @@ fn trees_nested_modes_order_invariance_and_d03() {
         }
     }
 
-    // tree_order_invariance + D-03
+    // tree_order_invariance
     let oi = by_id["tree_order_invariance"];
     let mut map_entries = BTreeMap::new();
     let mut order_a = Vec::new();
@@ -136,7 +136,7 @@ fn trees_nested_modes_order_invariance_and_d03() {
 }
 
 #[test]
-fn action_framing_theorem1_and_d01() {
+fn action_framing_is_injective_and_unprefixed_fault_collides() {
     let fx = load_fixtures();
     let limits = ResourceLimits::default();
     let af = get_val(&fx, "action_framing");
@@ -271,7 +271,10 @@ fn action_framing_theorem1_and_d01() {
             &BTreeMap::new(),
             &outs,
         );
-        assert_eq!(ma, mb, "D-01 mutant must collide on argv pair");
+        assert_eq!(
+            ma, mb,
+            "unprefixed fault-injection variant must collide on argv pair"
+        );
 
         let ema = merkle_task_cas::merkle::encode_action_preimage_mutant_no_len_prefix(
             get_str(ep, "task_id"),
@@ -289,7 +292,10 @@ fn action_framing_theorem1_and_d01() {
             &BTreeMap::new(),
             &outs,
         );
-        assert_eq!(ema, emb, "D-01 mutant must collide on env pair");
+        assert_eq!(
+            ema, emb,
+            "unprefixed fault-injection variant must collide on env pair"
+        );
     }
 }
 
@@ -315,8 +321,8 @@ fn strict_tree_decoder_rejects_crafted_and_reserved_git_hg_trees() {
         ("case_fold", raw_tree(&[(b"A.txt", 1), (b"a.txt", 1)])),
         ("git_lower", raw_tree(&[(b".git", 3)])),
         ("git_upper", raw_tree(&[(b".GIT", 3)])),
-        ("hg_lower_f2", raw_tree(&[(b".hg", 3)])),
-        ("hg_mixed_f2", raw_tree(&[(b".Hg", 3)])),
+        ("hg_lower", raw_tree(&[(b".hg", 3)])),
+        ("hg_mixed", raw_tree(&[(b".Hg", 3)])),
         ("non_ascii", raw_tree(&[("caf\u{00e9}".as_bytes(), 1)])),
         ("unsorted", raw_tree(&[(b"b", 1), (b"a", 1)])),
         ("duplicate", raw_tree(&[(b"a", 1), (b"a", 1)])),

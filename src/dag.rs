@@ -12,14 +12,16 @@ pub fn topo_sort_lex(manifest: &Manifest) -> Result<Vec<String>, MtcError> {
     topo_sort_lex_inner(manifest, false, false)
 }
 
-/// D-04 controlled mutant A: skips the `order.len() < tasks.len()` check after Kahn's loop.
+/// Fault-injection variant (`mutants` feature): skips the `order.len() < tasks.len()` check after Kahn's loop.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn topo_sort_lex_mutant_skip_len_check(manifest: &Manifest) -> Result<Vec<String>, MtcError> {
     topo_sort_lex_inner(manifest, true, false)
 }
 
-/// D-04 controlled mutant B: reverses DFS neighbor exploration order (descending instead of ascending).
+/// Fault-injection variant (`mutants` feature): reverses DFS neighbor exploration order (descending instead of ascending).
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn topo_sort_lex_mutant_descending_dfs(manifest: &Manifest) -> Result<Vec<String>, MtcError> {
     topo_sort_lex_inner(manifest, false, true)
 }

@@ -187,8 +187,11 @@ pub enum AuditPassOutcome {
     Err(ErrorCode),
 }
 
-/// Pure, total 6-rule classification function over all $2^5 = 32$ pass outcome states
-/// (`plan.md` §4.4).
+/// Pure, total 6-rule classification function over all $2^5 = 32$ pass outcome states.
+///
+/// Rules: (1) Pass 1 and Pass 2 disagree (one fails, or both succeed with different output trees) ->
+/// `NonDeterministic`; (2-4) Pass 1/3 exit or tree mismatch -> `UndeclaredInput`;
+/// (5) both Pass 1 & Pass 3 fail -> `ActionFailed`; (6) all 3 match -> `HermeticOk`.
 pub fn classify_audit_passes(
     r1: &AuditPassOutcome,
     r2: &AuditPassOutcome,
@@ -319,8 +322,9 @@ pub fn plan_dag(
     plan_dag_inner(workspace, cas, manifest, limits, true)
 }
 
-/// D-07 controlled mutant `plan_dag`: skips `.blob` SHA-256 verification on cache hit.
+/// Fault-injection variant (`mutants` feature) of `plan_dag`: skips `.blob` SHA-256 verification on cache hit.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn plan_dag_mutant_no_verify_on_read(
     workspace: &Path,
     cas: &CasStore,
@@ -438,7 +442,7 @@ fn plan_dag_inner(
 }
 
 /// Executes the DAG in Kahn lexicographical order with single-read input snapshots, mandatory
-/// verify-on-read cache hits, F1 `MAX_ACTION_BYTES` enforcement, F4 dedicated sandboxes, F7
+/// verify-on-read cache hits, `MAX_ACTION_BYTES` enforcement, dedicated sandboxes,
 /// copy-only sandbox staging, and atomic CAS children-before-parents commits.
 pub fn run_dag(
     workspace: &Path,
@@ -449,8 +453,9 @@ pub fn run_dag(
     run_dag_inner(workspace, cas, manifest, opts, false, true)
 }
 
-/// D-02 controlled mutant `run_dag`: encodes `dep_output_digests` as `U32(0)` in `preimage_action`.
+/// Fault-injection variant (`mutants` feature) of `run_dag`: encodes `dep_output_digests` as `U32(0)` in `preimage_action`.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn run_dag_mutant_zero_deps(
     workspace: &Path,
     cas: &CasStore,
@@ -460,8 +465,9 @@ pub fn run_dag_mutant_zero_deps(
     run_dag_inner(workspace, cas, manifest, opts, true, true)
 }
 
-/// D-07 controlled mutant `run_dag`: skips `.blob` SHA-256 verification on cache hit.
+/// Fault-injection variant (`mutants` feature) of `run_dag`: skips `.blob` SHA-256 verification on cache hit.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn run_dag_mutant_no_verify_on_read(
     workspace: &Path,
     cas: &CasStore,
@@ -628,7 +634,7 @@ fn run_dag_inner(
             continue;
         }
 
-        // Cache miss or --no-cache: stage direct deps outputs by COPY (F7).
+        // Cache miss or --no-cache: stage direct deps outputs strictly by copy.
         for dep in &task.deps {
             let leaves = dep_leaves.get(dep.as_str()).ok_or_else(|| {
                 MtcError::new(ErrorCode::Io, format!("missing dep outputs for {dep:?}"))
@@ -754,7 +760,7 @@ struct Pass1Saved {
     files: BTreeMap<RelPath, (ModeTag, Digest, PathBuf)>,
 }
 
-/// Three-pass hermeticity & non-determinism auditor (`plan.md` §4.4 + F2 `.hg` mirror exclusion).
+/// Three-pass hermeticity & non-determinism auditor (excluding `.git`, `.hg`, and active in-workspace `--cas` from the ambient workspace mirror).
 pub fn audit_hermetic(
     workspace: &Path,
     cas: Option<&CasStore>,
@@ -764,7 +770,7 @@ pub fn audit_hermetic(
     verify_open_flags_self_test()?;
     let ws_canon = canonicalize_dir(workspace)?;
 
-    // N1: Match static manifest validation CAS exclusion identically (do NOT exclude `.mtc-cas`
+    // External --cas exclusion: match static manifest validation identically (do NOT exclude `.mtc-cas`
     // when an external `--cas` outside `--workspace` is supplied).
     let cas_rel_exclude: Option<String> = match cas {
         Some(c) => {
@@ -1032,9 +1038,10 @@ pub fn audit_hermetic(
     Ok(verdicts)
 }
 
-/// D-05 controlled mutant: runs every task once in a single shared mirror of the live workspace,
+/// Fault-injection variant (`mutants` feature): runs every task once in a single shared mirror of the live workspace,
 /// failing to detect undeclared inputs, grandparent outputs, or non-determinism.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn audit_hermetic_mutant_single_pass_in_workspace(
     workspace: &Path,
     manifest: &Manifest,
@@ -1052,7 +1059,7 @@ pub fn audit_hermetic_mutant_single_pass_in_workspace(
         .flat_map(|t| t.outputs.iter().map(RelPath::folded))
         .collect();
 
-    let sandbox = TempDirGuard::create_in(&std::env::temp_dir(), "audit-mutant-d05")?;
+    let sandbox = TempDirGuard::create_in(&std::env::temp_dir(), "audit-mutant-single-pass")?;
     let mut total_bytes = 0u64;
     let mirror = build_base_workspace_mirror(
         &ws_canon,
@@ -1225,14 +1232,14 @@ fn build_base_workspace_mirror(
         for entry in entries.into_iter().rev() {
             let os_name = entry.file_name();
             let Some(name_str) = os_name.to_str() else {
-                // Non-UTF-8 ambient filename is unreachable by printable-ASCII S1 RelPath builtins.
+                // Non-UTF-8 ambient filename is unreachable by printable-ASCII RelPath built-ins.
                 continue;
             };
             if !is_valid_tree_component_lexical(name_str) {
                 // Unreachable non-ASCII / non-RelPath ambient filename.
                 continue;
             }
-            // Exclude .git and .hg case-insensitively (Rule 4 + F2).
+            // Exclude .git and .hg case-insensitively (Rule 4).
             if is_reserved_component(name_str) {
                 continue;
             }

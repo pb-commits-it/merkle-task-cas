@@ -11,7 +11,7 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 - `src/manifest.rs` — Ordered 10-rule `mtc.manifest.v1` static validator with ASCII case-fold disjointness (including directory-prefix case-folding) and static `--out` binding.
 - `src/dag.rs` — Deterministic Kahn lexicographical min-heap scheduler and iterative ascending `(node, next_neighbor_idx)` canonical cycle witness extractor.
 - `src/cas.rs` — Local CAS with crash-safe concurrent `VERSION` (`MTC1\n`) initialization, dedicated `sandboxes/` directory, children-before-parents atomic `O_EXCL` + `sync_all` + `hard_link` commits, O(1) running budget counters, mandatory verify-on-read with bounded DAG-tree walk, and concurrent-safe `verify-cas`.
-- `src/action.rs` — Frozen S1 pure-Rust built-in action engine (`builtin:copy`, `builtin:concat`, `builtin:replace`, `builtin:sort-lines`, `builtin:hash-manifest`, `builtin:count-bytes`, `builtin:audit-nondet`) with single-read hash-what-you-stage, copy-only dependency staging, `create_new` output creation, and atomic copy-only workspace materialization.
+- `src/action.rs` — Pure-Rust built-in action engine (`builtin:copy`, `builtin:concat`, `builtin:replace`, `builtin:sort-lines`, `builtin:hash-manifest`, `builtin:count-bytes`, `builtin:audit-nondet`) with single-read hash-what-you-stage, copy-only dependency staging, `create_new` output creation, and atomic copy-only workspace materialization.
 - `src/engine.rs` — Orchestration for `plan`, `run`, and total 3-pass `audit-hermetic` (32/32 pass-outcome states classified).
 - `src/cli.rs` — Zero-dependency `OsString` CLI parser and canonical `--json` / human formatters with explicit `io::Write` error propagation.
 
@@ -24,7 +24,7 @@ merkle-task-cas verify-cas     --cas <dir> [--json]
 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]
 ```
 
-## S1 CAS Layout & Resource Limits
+## CAS Layout & Resource Limits
 
 Default `--cas` is `<workspace>/.mtc-cas`:
 
@@ -41,7 +41,7 @@ Default `--cas` is `<workspace>/.mtc-cas`:
     └── <action_digest_64hex>.receipt               # Canonical mtc.receipt.v1 JSON + '\n'
 ```
 
-Approved default S1 resource caps (`src/limits.rs`):
+Default resource caps (`src/limits.rs`):
 
 | Constant | Default Cap |
 |---|---|
@@ -77,7 +77,7 @@ cargo +1.85.0 test --offline --locked
 - Zero network access, zero third-party crates, zero `unsafe` code, and zero arbitrary process spawning (`std::process::Command` is never called in library or CLI code).
 - Manifests are restricted to the closed `builtin:*` registry and cannot target `.git`, `.hg`, or the active `--cas` directory under ASCII case-folding.
 - **Workspace overwrite scope:** An untrusted manifest can overwrite existing regular files inside `--workspace` outside `.git`, `.hg`, and the active `--cas` (for example build scripts or project configuration files) whenever `run` materializes declared `outputs` without `--cas-only`. Output materialization walks parent components without following symlinks, refuses symlinks/directories/special files at target paths, and atomically replaces existing regular files by copying verified CAS blobs via `O_EXCL` staging + `rename` (never hard-linking CAS blobs into the workspace).
-- Residual boundaries: concurrent same-UID intermediate directory rename races inside a live `--workspace` require OS-level mount isolation; unkeyed local CAS integrity detects bit-rot, dangling refs, and partial writes while privileged same-UID full-CAS recomputation requires cryptographic receipt signing (deferred to a future generation).
+- Residual boundaries: concurrent same-UID intermediate directory rename races inside a live `--workspace` require OS-level mount isolation; unkeyed local CAS integrity detects bit-rot, dangling refs, and partial writes while privileged same-UID full-CAS recomputation requires cryptographic receipt signing, which is not implemented.
 
 ## License
 

@@ -62,8 +62,8 @@ impl CasVerifyReport {
 }
 
 /// Local content-addressed storage (`MTC1`) with O(1) running budget counters, crash-safe
-/// `VERSION` initialization (F4), dedicated `sandboxes/` directory (F4), and mandatory
-/// verify-on-read (B5/D-07).
+/// `VERSION` initialization, dedicated `sandboxes/` directory, and mandatory
+/// verify-on-read.
 #[derive(Debug)]
 pub struct CasStore {
     root: PathBuf,
@@ -92,7 +92,7 @@ impl CasStore {
 
     /// Inspects CAS `VERSION` and initialization state without writing to disk.
     ///
-    /// Under F4: a missing directory, an empty directory, or a directory containing ONLY empty
+    /// A missing directory, an empty directory, or a directory containing ONLY empty
     /// `tmp/` and/or empty `sandboxes/` (plus optional interrupted `tmp/version-*.tmp` staging
     /// files) without `VERSION`, `objects/`, or `actions/` is treated as `CasState::Uninitialized`.
     pub fn check_version_readonly(&self) -> Result<CasState, MtcError> {
@@ -135,7 +135,7 @@ impl CasStore {
         if is_uninitialized_dir_without_version(&canon)? {
             return Ok(CasState::Uninitialized);
         }
-        // B2(b): Re-check VERSION once to close the check-then-scan race when a concurrent
+        // Re-check VERSION once to close the check-then-scan race when a concurrent
         // process links VERSION and creates objects/actions between our first stat and scan.
         if let Some(c) = read_and_verify_version(&canon)? {
             return Ok(CasState::Initialized(c));
@@ -146,7 +146,7 @@ impl CasStore {
         ))
     }
 
-    /// Ensures the CAS directory is initialized (crash-safely under F4) and `VERSION == b"MTC1\n"`,
+    /// Ensures the CAS directory is crash-safely initialized and `VERSION == b"MTC1\n"`,
     /// returning the canonicalized CAS root path and priming the O(1) running budget counters.
     pub fn ensure_initialized(&self, limits: &ResourceLimits) -> Result<PathBuf, MtcError> {
         let canon = match self.check_version_readonly()? {
@@ -160,7 +160,7 @@ impl CasStore {
         Ok(canon)
     }
 
-    /// Returns `<cas_canon>/sandboxes` (dedicated F4 sandbox directory separate from `tmp/`).
+    /// Returns `<cas_canon>/sandboxes` (dedicated sandbox directory separate from `tmp/`).
     pub fn sandbox_dir(&self, limits: &ResourceLimits) -> Result<PathBuf, MtcError> {
         let canon = self.ensure_initialized(limits)?;
         ensure_parent_dirs_no_symlink(&canon, &["sandboxes"], 0o700)
@@ -254,7 +254,7 @@ impl CasStore {
         })?;
 
         // Step A: create tmp/ first (a crash here leaves only empty tmp/, treated as uninitialized).
-        // B2(b): Never delete other processes' live tmp/version-*.tmp files; each process manages
+        // Never delete other processes' live tmp/version-*.tmp files; each process manages
         // only its own uniquely-named staging file.
         let tmp_dir = ensure_parent_dirs_no_symlink(&canon, &["tmp"], 0o700)?;
 
@@ -415,7 +415,7 @@ impl CasStore {
         decode_receipt_strict(action_digest, &bytes, limits)
     }
 
-    /// Reads and strictly verifies an `.action` object on the read path (enforcing F1 cap).
+    /// Reads and strictly verifies an `.action` object on the read path (enforcing `MAX_ACTION_BYTES`).
     pub fn get_action_verified(
         &self,
         canon: &Path,
@@ -525,8 +525,9 @@ impl CasStore {
         Ok(len)
     }
 
-    /// D-07 controlled mutant helper: streams a `.blob` WITHOUT verifying its SHA-256 digest!
+    /// Fault-injection variant (`mutants` feature): streams a `.blob` WITHOUT verifying its SHA-256 digest.
     #[cfg(feature = "mutants")]
+    #[doc(hidden)]
     pub fn stream_blob_unverified_mutant<W: Write>(
         &self,
         canon: &Path,
@@ -595,9 +596,10 @@ impl CasStore {
         Ok((receipt, leaves))
     }
 
-    /// D-07 controlled mutant cache-hit loader: decodes receipt & tree structure WITHOUT
+    /// Fault-injection variant (`mutants` feature): decodes receipt & tree structure WITHOUT
     /// verifying referenced `.blob` SHA-256 digests!
     #[cfg(feature = "mutants")]
+    #[doc(hidden)]
     pub fn load_cache_hit_mutant_no_blob_verify(
         &self,
         canon: &Path,
@@ -644,7 +646,7 @@ impl CasStore {
     }
 
     /// Bounded iterative `.tree` walk stopping fail-closed as soon as accumulated leaves exceed
-    /// `max_leaves` (N3) and parsing leaf paths under `limits` (N5).
+    /// `max_leaves` (bounded by declared outputs) and parsing leaf paths under caller `limits`.
     pub fn walk_and_verify_tree_bounded(
         &self,
         canon: &Path,
@@ -864,7 +866,7 @@ impl CasStore {
         })
     }
 
-    /// Atomically commits a canonical `.action` object (enforcing F1 `MAX_ACTION_BYTES` on write!).
+    /// Atomically commits a canonical `.action` object (enforcing `MAX_ACTION_BYTES` on write).
     pub fn put_action(
         &self,
         canon: &Path,
@@ -1070,7 +1072,7 @@ impl CasStore {
 
 /// Full end-to-end CAS verifier: enforces `VERSION == b"MTC1\n"`, walks `objects/sha256/` and
 /// `actions/sha256/` in sorted order, re-hashes and canonically decodes every object, detects
-/// dangling action/tree/blob references, and cleanly counts stale `tmp/` entries (F4).
+/// dangling action/tree/blob references, and cleanly counts stale `tmp/` entries.
 pub fn verify_cas(cas: &CasStore, limits: &ResourceLimits) -> Result<CasVerifyReport, MtcError> {
     let canon = match cas.check_version_readonly()? {
         CasState::Initialized(c) => c,
@@ -1092,9 +1094,10 @@ enum VerifyMode {
     LenientReceipt,
 }
 
-/// D-06 controlled mutant A: checks only file presence and byte length against recorded sizes,
+/// Fault-injection variant (`mutants` feature): checks only file presence and byte length against recorded sizes,
 /// skipping content re-hashing and dangling-reference walks.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn verify_cas_mutant_size_only(
     cas: &CasStore,
     expected_sizes: &BTreeMap<String, u64>,
@@ -1161,9 +1164,10 @@ pub fn verify_cas_mutant_size_only(
     Ok(report)
 }
 
-/// D-06 controlled mutant B: uses lenient uppercase-accepting receipt decoder instead of
+/// Fault-injection variant (`mutants` feature): uses a lenient uppercase-accepting receipt decoder instead of
 /// byte-exact canonical verification.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn verify_cas_mutant_lenient_receipt(
     cas: &CasStore,
     limits: &ResourceLimits,
@@ -1203,7 +1207,7 @@ fn verify_cas_inner(
     check_sandboxes_dir_hygiene(canon)?;
     let tmp_leftovers = count_tmp_leftovers(canon)?;
 
-    // B2(a): Walk actions/sha256/ BEFORE objects/sha256/!
+    // Concurrent-safe walk order: walk actions/sha256/ BEFORE objects/sha256/.
     // Because `run` commits children before parents (blob -> tree -> action -> receipt), listing
     // receipts first guarantees every child object of every listed receipt already exists on disk
     // before we walk objects/sha256/.
@@ -1360,7 +1364,7 @@ fn verify_cas_inner(
     }
 
     // Cross-reference integrity: every valid receipt must resolve its .action, .tree, and .blob refs.
-    // B2(a): If a lookup misses in the walked maps (e.g. concurrent activity), verify that specific
+    // Concurrent fallback: if a lookup misses in the walked maps (e.g. concurrent activity), verify that specific
     // object directly on disk before reporting ERR_CAS_CORRUPT.
     let mut checked_trees: BTreeSet<Digest> = BTreeSet::new();
     for receipt in &valid_receipts {
@@ -1564,7 +1568,7 @@ fn is_uninitialized_dir_without_version(canon: &Path) -> Result<bool, MtcError> 
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if meta.file_type().is_dir() && (name_str == "tmp" || name_str == "sandboxes") {
-            // F4: empty tmp/ or sandboxes/ (or tmp/ holding only interrupted/live version-*.tmp)
+            // Empty tmp/ or sandboxes/ (or tmp/ holding only interrupted/live version-*.tmp)
             // without VERSION is uninitialized, NOT false corruption.
             let sub = match fs::read_dir(&path) {
                 Ok(rd) => rd,

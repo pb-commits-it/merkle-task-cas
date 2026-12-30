@@ -54,7 +54,7 @@ pub enum AuditNondetMode {
     SandboxPath,
 }
 
-/// Statically validated S1 built-in operator call.
+/// Statically validated built-in operator call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParsedBuiltin {
     Copy {
@@ -94,7 +94,7 @@ pub enum ParsedBuiltin {
     },
 }
 
-/// Raw shape-parsed builtin arguments (before Rule 4 `RelPath` validation — F6).
+/// Raw shape-parsed built-in arguments (before Rule 4 `RelPath` validation).
 #[derive(Clone, Debug)]
 struct RawBuiltinShape {
     op: &'static str,
@@ -123,8 +123,8 @@ pub fn parse_manifest(bytes: &[u8], limits: &ResourceLimits) -> Result<Manifest,
 }
 
 /// Parses and validates an `mtc.manifest.v1` JSON document enforcing exact Rules 1..10 precedence
-/// plus F2 (`.hg`), F3 (directory prefix case-folding), F6 (Rule 2 shape-only / Rule 4 paths),
-/// and F7 (`--out` statically bound to `task.outputs`).
+/// including `.hg` reservation, directory-prefix ASCII case folding, Rule 2 shape-only / Rule 4
+/// path validation, and static `--out` binding to `task.outputs`.
 pub fn parse_manifest_with_cas(
     bytes: &[u8],
     cas_rel: Option<&str>,
@@ -332,7 +332,7 @@ pub fn parse_manifest_with_cas(
         });
     }
 
-    // Rule 2: Task IDs, env keys, and static builtin argv SHAPE ONLY (F6).
+    // Rule 2: Task IDs, env keys, and static built-in argv shape only (paths checked in Rule 4).
     let mut task_ids: BTreeSet<&str> = BTreeSet::new();
     let mut shapes: Vec<RawBuiltinShape> = Vec::with_capacity(parsed_raw.len());
     for task in &parsed_raw {
@@ -378,7 +378,7 @@ pub fn parse_manifest_with_cas(
         }
     }
 
-    // Rule 4 (manifest-wide staged sub-passes in deterministic task -> inputs -> outputs -> argv order, F2 & F6):
+    // Rule 4 (manifest-wide staged sub-passes in deterministic task -> inputs -> outputs -> argv order):
     // 4a: Lexical RelPath validity.
     let mut rel_inputs: Vec<Vec<RelPath>> = Vec::with_capacity(parsed_raw.len());
     let mut rel_outputs: Vec<Vec<RelPath>> = Vec::with_capacity(parsed_raw.len());
@@ -402,7 +402,7 @@ pub fn parse_manifest_with_cas(
         rel_argv_paths.push(a_paths);
     }
 
-    // 4b: Reserved VCS directory components (.git and .hg, ASCII case-insensitive — F2).
+    // 4b: Reserved VCS directory components (.git and .hg, ASCII case-insensitive).
     for idx in 0..parsed_raw.len() {
         for p in rel_inputs[idx]
             .iter()
@@ -544,7 +544,7 @@ pub fn parse_manifest_with_cas(
     }
 
     // Rule 8: Remaining file/dir prefix collisions, cross-case path collisions,
-    // AND F3 directory-prefix ASCII case-folding collisions!
+    // and directory-prefix ASCII case-folding collisions.
     let mut exact_paths: BTreeMap<String, &str> = BTreeMap::new();
     let mut dir_spellings: BTreeMap<String, &str> = BTreeMap::new();
     let mut unique_io: BTreeSet<&str> = BTreeSet::new();
@@ -601,7 +601,7 @@ pub fn parse_manifest_with_cas(
         }
     }
 
-    // F7: Statically require every `--out` operand to be one of the task's declared outputs.
+    // Statically require every `--out` operand to be one of the task's declared outputs.
     for (idx, (task, shape)) in parsed_raw.iter().zip(shapes.iter()).enumerate() {
         if !rel_outputs[idx]
             .iter()
@@ -816,7 +816,7 @@ fn find_value<'a>(
         .ok_or_else(|| MtcError::new(ErrorCode::InvalidArgv, format!("missing required {flag}")))
 }
 
-/// Validates builtin operator registry membership and flag/operand shape ONLY (Rule 2 / F6).
+/// Validates built-in operator registry membership and flag/operand shape only (Rule 2).
 fn parse_builtin_shape(argv: &[String]) -> Result<RawBuiltinShape, MtcError> {
     let Some(first) = argv.first() else {
         return Err(MtcError::new(ErrorCode::EmptyArgv, "argv cannot be empty"));
@@ -832,7 +832,7 @@ fn parse_builtin_shape(argv: &[String]) -> Result<RawBuiltinShape, MtcError> {
         other => {
             return Err(MtcError::new(
                 ErrorCode::UnknownAction,
-                format!("unknown action {other:?}; only frozen S1 builtin:* actions are allowed"),
+                format!("unknown action {other:?}; only builtin:* actions are allowed"),
             ));
         }
     };

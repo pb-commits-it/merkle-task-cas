@@ -18,7 +18,7 @@ use crate::path::{
 };
 use crate::sha256::{Digest, Sha256};
 
-/// Isolated execution context for pure-Rust S1 built-in synthetic actions.
+/// Isolated execution context for pure-Rust built-in actions.
 #[derive(Clone, Debug)]
 pub struct ActionContext {
     pub sandbox_root: PathBuf,
@@ -36,8 +36,8 @@ pub struct ProducedOutput {
     pub sandbox_path: PathBuf,
 }
 
-/// Executes a task's frozen S1 builtin strictly inside `ctx.sandbox_root`, creates new outputs
-/// using `create_new(true)` (F7), and performs post-action verification (`ERR_MISSING_OUTPUT`,
+/// Executes a task's built-in action strictly inside `ctx.sandbox_root`, creates new outputs
+/// using `create_new(true)`, and performs post-action verification (`ERR_MISSING_OUTPUT`,
 /// `ERR_UNDECLARED_OUTPUT`, `MAX_ACTION_OUTPUT_BYTES`).
 pub fn execute_task_in_sandbox(
     task: &TaskSpec,
@@ -49,7 +49,7 @@ pub fn execute_task_in_sandbox(
     verify_sandbox_outputs(&ctx.sandbox_root, &task.outputs, staged_paths, &ctx.limits)
 }
 
-/// Executes a parsed frozen S1 builtin inside `ctx.sandbox_root`.
+/// Executes a parsed built-in action inside `ctx.sandbox_root`.
 pub fn execute_builtin(op: &ParsedBuiltin, ctx: &ActionContext) -> Result<(), MtcError> {
     match op {
         ParsedBuiltin::Copy {
@@ -629,7 +629,7 @@ pub fn snapshot_input_into_sandbox(
     Ok((mode_tag, digest, len))
 }
 
-/// Stages a verified CAS blob into `sandbox_root` strictly by **copy** (F7: never hard-link CAS
+/// Stages a verified CAS blob into `sandbox_root` strictly by **copy** (never hard-link CAS
 /// blobs into a writable sandbox!).
 pub fn stage_cas_blob_by_copy(
     cas: &CasStore,
@@ -647,8 +647,9 @@ pub fn stage_cas_blob_by_copy(
     Ok(len)
 }
 
-/// D-07 controlled mutant helper: stages a CAS blob by copy WITHOUT verifying its SHA-256 digest!
+/// Fault-injection variant (`mutants` feature): stages a CAS blob by copy WITHOUT verifying its SHA-256 digest.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn stage_cas_blob_by_copy_mutant_unverified(
     cas: &CasStore,
     cas_canon: &Path,
@@ -677,8 +678,9 @@ pub fn materialize_outputs_to_workspace(
     materialize_outputs_inner(ws_canon, cas, cas_canon, outputs, limits, true)
 }
 
-/// D-07 controlled mutant materializer skipping `.blob` SHA-256 verification.
+/// Fault-injection variant (`mutants` feature): materializes outputs while skipping `.blob` SHA-256 verification.
 #[cfg(feature = "mutants")]
+#[doc(hidden)]
 pub fn materialize_outputs_to_workspace_mutant_unverified(
     ws_canon: &Path,
     cas: &CasStore,

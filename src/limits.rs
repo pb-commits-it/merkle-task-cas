@@ -21,7 +21,7 @@ pub const MAX_PATH_DEPTH: usize = 32;
 pub const MAX_COMPONENT_BYTES: usize = 255;
 pub const MAX_TREE_ENTRIES: usize = 4_096;
 pub const MAX_TREE_BYTES: usize = 1_572_864;
-/// F1 binding condition: 2 MiB covers worst-case legal S1 action preimages (1,067,548 B)
+/// 2 MiB covers worst-case legal built-in action preimages (1,067,548 B)
 /// and is enforced identically on write (`ERR_RESOURCE_LIMIT`) and read (`ERR_CAS_CORRUPT`).
 pub const MAX_ACTION_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_RECEIPT_BYTES: usize = 4_096;

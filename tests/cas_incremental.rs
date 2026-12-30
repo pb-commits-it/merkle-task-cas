@@ -70,7 +70,7 @@ fn collect_all_files(root: &std::path::Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn diamond_incremental_v1_v2_cli_plan_run_early_cutoff_and_d02() {
+fn diamond_incremental_v1_v2_cli_plan_run_early_cutoff_and_zero_deps_fault() {
     let fx = load_fixtures();
     let dd = get_val(&fx, "dag_diamond_incremental");
     let ws = temp_dir("mtc-diam-ws");
@@ -287,7 +287,7 @@ fn diamond_incremental_v1_v2_cli_plan_run_early_cutoff_and_d02() {
     assert_eq!(get_u64(get_val(&ncj, "summary"), "executed"), 5);
     assert_eq!(get_u64(get_val(&ncj, "summary"), "cache_hits"), 0);
 
-    // D-02 controlled mutant: encoding dep_output_digests as U32(0) yields stale cache hit
+    // Fault-injection variant: encoding dep_output_digests as U32(0) yields stale cache hit
     #[cfg(feature = "mutants")]
     {
         let limits = ResourceLimits::default();
@@ -296,8 +296,8 @@ fn diamond_incremental_v1_v2_cli_plan_run_early_cutoff_and_d02() {
             &limits,
         )
         .expect("parse");
-        let mws = temp_dir("mtc-d02-ws");
-        let mcas_dir = temp_dir("mtc-d02-cas");
+        let mws = temp_dir("mtc-zerodeps-ws");
+        let mcas_dir = temp_dir("mtc-zerodeps-cas");
         let mcas = CasStore::open(mcas_dir.path());
         write_ws_files(mws.path(), get_val(dd, "workspace_v1"));
         let r1 = merkle_task_cas::engine::run_dag_mutant_zero_deps(
@@ -310,7 +310,7 @@ fn diamond_incremental_v1_v2_cli_plan_run_early_cutoff_and_d02() {
                 limits: limits.clone(),
             },
         )
-        .expect("d02 v1");
+        .expect("zero-deps fault v1");
         let ml1 = r1.iter().find(|e| e.task_id == "mid_left").expect("ml");
         assert_eq!(
             ml1.action_digest.to_hex(),
@@ -328,7 +328,7 @@ fn diamond_incremental_v1_v2_cli_plan_run_early_cutoff_and_d02() {
                 limits,
             },
         )
-        .expect("d02 v2");
+        .expect("zero-deps fault v2");
         let ml2 = r2.iter().find(|e| e.task_id == "mid_left").expect("ml");
         assert_eq!(ml2.status, RunStatus::CacheHit);
         assert_eq!(ml2.output_tree_digest, ml1.output_tree_digest);
@@ -395,7 +395,7 @@ fn dag_early_cutoff_same_byte_len() {
 }
 
 #[test]
-fn cas_integrity_tamper_dangling_version_mismatch_d06_and_d07() {
+fn cas_integrity_tamper_dangling_version_mismatch_and_verify_faults() {
     let fx = load_fixtures();
     let dd = get_val(&fx, "dag_diamond_incremental");
     let ci = get_val(&fx, "cas_integrity");
@@ -471,11 +471,8 @@ fn cas_integrity_tamper_dangling_version_mismatch_d06_and_d07() {
                 &expected_sizes,
                 &limits,
             )
-            .expect("d06 mutant");
-            assert!(
-                mrep.is_ok(),
-                "D-06 size-only mutant must miss 1-bit blob flip"
-            );
+            .expect("size-only fault");
+            assert!(mrep.is_ok(), "size-only fault must miss 1-bit blob flip");
         }
     }
 
@@ -572,7 +569,7 @@ fn cas_integrity_tamper_dangling_version_mismatch_d06_and_d07() {
                 &CasStore::open(cas_dir.path()),
                 &limits,
             )
-            .expect("d06 lenient");
+            .expect("lenient-receipt fault");
             assert!(
                 lenient.is_ok(),
                 "lenient hex decoder misses XOR 0x20 case flip"
@@ -657,7 +654,7 @@ fn cas_integrity_tamper_dangling_version_mismatch_d06_and_d07() {
         }
     }
 
-    // 7. corruption_laundering_blocked (D-07)
+    // 7. corruption_laundering_blocked
     {
         let cl = get_val(ci, "corruption_laundering_blocked");
         let mid_left_action = get_str(cl, "expected_mid_left_action_digest");
@@ -688,20 +685,20 @@ fn cas_integrity_tamper_dangling_version_mismatch_d06_and_d07() {
                 cas_dir.path().to_str().unwrap(),
                 "--json",
             ]);
-            assert_eq!(out.status.code(), Some(1), "D-07 {cmd} must fail closed");
+            assert_eq!(out.status.code(), Some(1), "{cmd} must fail closed");
             assert_eq!(
                 get_str(&parse_json_bytes(&out.stderr), "code"),
                 "ERR_CAS_CORRUPT"
             );
             assert!(
                 !receipt_path(cas_dir.path(), mid_left_action).exists(),
-                "D-07 {cmd} must write ZERO poisoned mid_left receipt"
+                "{cmd} must write ZERO poisoned mid_left receipt"
             );
         }
 
         // Verify truth output tree digest on clean rebuild
-        let truth_ws = temp_dir("mtc-d07-truth-ws");
-        let truth_cas_dir = temp_dir("mtc-d07-truth-cas");
+        let truth_ws = temp_dir("mtc-launder-truth-ws");
+        let truth_cas_dir = temp_dir("mtc-launder-truth-cas");
         write_ws_files(truth_ws.path(), get_val(dd, "workspace_v1"));
         write_ws_files(truth_ws.path(), get_val(cl, "workspace_edit"));
         let truth_res = run_dag(
@@ -715,7 +712,7 @@ fn cas_integrity_tamper_dangling_version_mismatch_d06_and_d07() {
         assert_eq!(ml_truth.action_digest.to_hex(), mid_left_action);
         assert_eq!(ml_truth.output_tree_digest.to_hex(), truth_tree);
 
-        // D-07 controlled mutant reproduces exact corruption laundering
+        // Fault-injection variant reproduces exact corruption laundering
         #[cfg(feature = "mutants")]
         {
             let (ws, cas_dir, _md, _mp) = build_clean_cas();
@@ -731,7 +728,7 @@ fn cas_integrity_tamper_dangling_version_mismatch_d06_and_d07() {
                 &manifest,
                 RunOptions::default(),
             )
-            .expect("D-07 mutant succeeds and launders corruption");
+            .expect("fault-injection variant succeeds and launders corruption");
             let ml_mut = mres.iter().find(|e| e.task_id == "mid_left").unwrap();
             assert_eq!(ml_mut.action_digest.to_hex(), mid_left_action);
             assert_eq!(ml_mut.output_tree_digest.to_hex(), laundered_tree);
@@ -788,7 +785,7 @@ fn cas_integrity_tamper_dangling_version_mismatch_d06_and_d07() {
 }
 
 #[test]
-fn f1_binding_max_action_bytes_1599_task_boundary_and_write_read_consistency() {
+fn max_action_bytes_1599_task_boundary_and_write_read_consistency() {
     // 1. Build exact 1,599-task / 1,598-dep 128-byte-ID manifest encoding 262,219 B (> old 256 KiB cap).
     let n_deps = 1_598usize;
     let id_len = 128usize;
@@ -819,7 +816,7 @@ fn f1_binding_max_action_bytes_1599_task_boundary_and_write_read_consistency() {
         &agg_outs,
         &limits,
     )
-    .expect("F1 2 MiB cap must accept 262,219 B preimage");
+    .expect("2 MiB cap must accept 262,219 B preimage");
     assert_eq!(pre.len(), 262_219);
     assert!(pre.len() > 262_144);
 
@@ -879,8 +876,8 @@ fn f1_binding_max_action_bytes_1599_task_boundary_and_write_read_consistency() {
     let manifest =
         parse_manifest(manifest_raw.as_bytes(), &limits).expect("parse 1599-task manifest");
 
-    let ws = temp_dir("mtc-f1-ws");
-    let cas_dir = temp_dir("mtc-f1-cas");
+    let ws = temp_dir("mtc-actcap-ws");
+    let cas_dir = temp_dir("mtc-actcap-cas");
     write_file(ws.path(), "src/s.txt", b"s\n");
     let cas = CasStore::open(cas_dir.path());
 
@@ -895,12 +892,12 @@ fn f1_binding_max_action_bytes_1599_task_boundary_and_write_read_consistency() {
             limits: limits.clone(),
         },
     )
-    .expect("F1 cold run must succeed");
+    .expect("cold run must succeed");
     assert_eq!(cold.len(), 1_599);
     assert!(cold.iter().all(|e| e.status == RunStatus::Executed));
 
     // Plan (must report 100% cache_hit, zero ERR_CAS_CORRUPT!)
-    let plan = plan_dag(ws.path(), &cas, &manifest, &limits).expect("F1 plan must succeed");
+    let plan = plan_dag(ws.path(), &cas, &manifest, &limits).expect("plan must succeed");
     assert_eq!(plan.len(), 1_599);
     assert!(
         plan.iter()
@@ -918,11 +915,11 @@ fn f1_binding_max_action_bytes_1599_task_boundary_and_write_read_consistency() {
             limits: limits.clone(),
         },
     )
-    .expect("F1 warm run must succeed");
+    .expect("warm run must succeed");
     assert!(warm.iter().all(|e| e.status == RunStatus::CacheHit));
 
     // verify-cas (must pass cleanly with 0 corrupt objects!)
-    let rep = verify_cas(&cas, &limits).expect("F1 verify-cas must succeed");
+    let rep = verify_cas(&cas, &limits).expect("verify-cas must succeed");
     assert!(rep.is_ok(), "corrupt={:?}", rep.corrupt);
     assert_eq!(rep.actions, 1_599);
     assert_eq!(rep.receipts, 1_599);
@@ -949,7 +946,7 @@ fn f1_binding_max_action_bytes_1599_task_boundary_and_write_read_consistency() {
         &tiny_limits,
     )
     .unwrap();
-    let cas2_dir = temp_dir("mtc-f1-cap-cas");
+    let cas2_dir = temp_dir("mtc-actcap-cap-cas");
     let cas2 = CasStore::open(cas2_dir.path());
     let err = run_dag(
         ws.path(),
@@ -972,9 +969,9 @@ fn f1_binding_max_action_bytes_1599_task_boundary_and_write_read_consistency() {
 }
 
 #[test]
-fn f4_dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
+fn dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
     let limits = ResourceLimits::default();
-    let ws = temp_dir("mtc-f4-ws");
+    let ws = temp_dir("mtc-casinit-ws");
     write_file(ws.path(), "src/a.txt", b"hello\n");
     let manifest = parse_manifest(
         br#"{
@@ -993,7 +990,7 @@ fn f4_dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
     .unwrap();
 
     // 1a. Simulated interrupted init with empty tmp/ without VERSION -> Uninitialized
-    let cas_dir = temp_dir("mtc-f4-cas");
+    let cas_dir = temp_dir("mtc-casinit-cas");
     fs::create_dir(cas_dir.path().join("tmp")).unwrap();
     let cas = CasStore::open(cas_dir.path());
 
@@ -1019,9 +1016,9 @@ fn f4_dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
     assert_eq!(rep_clean.tmp_leftovers, 0);
 
     // 1b. Simulated interrupted/live version-*.tmp without VERSION: treated as Uninitialized,
-    // and run MUST NOT delete another process's tmp/version-*.tmp (B2(b)), while still succeeding
+    // and run MUST NOT delete another process's tmp/version-*.tmp, while still succeeding
     // and reporting tmp_leftovers cleanly without branding intact CAS corrupt.
-    let cas_ver_tmp = temp_dir("mtc-f4-vertmp-cas");
+    let cas_ver_tmp = temp_dir("mtc-casinit-vertmp-cas");
     fs::create_dir(cas_ver_tmp.path().join("tmp")).unwrap();
     let foreign_tmp = cas_ver_tmp.path().join("tmp/version-99999-1.tmp");
     fs::write(&foreign_tmp, b"MTC1\n").unwrap();
@@ -1034,7 +1031,7 @@ fn f4_dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
     assert_eq!(r_vt[0].status, RunStatus::Executed);
     assert!(
         foreign_tmp.exists(),
-        "B2(b): initializer must never delete another process's version-*.tmp"
+        "initializer must never delete another process's version-*.tmp"
     );
     let rep_vt = verify_cas(&cas_vt, &limits).expect("verify with foreign version tmp");
     assert!(rep_vt.is_ok());
@@ -1062,7 +1059,7 @@ fn f4_dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
     assert_eq!(get_u64(&cj, "tmp_leftovers"), 1);
 
     // 3. Committed objects/ without VERSION STILL fails closed with ERR_CAS_CORRUPT!
-    let bad_cas_dir = temp_dir("mtc-f4-bad-cas");
+    let bad_cas_dir = temp_dir("mtc-casinit-bad-cas");
     fs::create_dir_all(bad_cas_dir.path().join("objects/sha256")).unwrap();
     let bad_cas = CasStore::open(bad_cas_dir.path());
     assert_eq!(
@@ -1072,10 +1069,10 @@ fn f4_dedicated_sandboxes_crash_safe_init_and_stale_tmp_reporting() {
 }
 
 #[test]
-fn f5_golden_vectors_for_every_frozen_mtc1_builtin() {
+fn golden_vectors_for_every_mtc1_builtin() {
     let limits = ResourceLimits::default();
     let run_op = |files: &[(&str, &[u8])], env: &[(&str, &str)], argv: &[&str], nonce: u64| {
-        let sb = temp_dir("mtc-f5-sb");
+        let sb = temp_dir("mtc-builtin-sb");
         for &(rel, data) in files {
             write_file(sb.path(), rel, data);
         }
@@ -1341,7 +1338,7 @@ fn f5_golden_vectors_for_every_frozen_mtc1_builtin() {
 }
 
 #[test]
-fn f7_sandbox_blob_isolation_copy_only_create_new_and_static_out_binding() {
+fn sandbox_blob_isolation_copy_only_create_new_and_static_out_binding() {
     let limits = ResourceLimits::default();
 
     // 1. Static validation refuses --out that is not in task.outputs (ERR_INVALID_ARGV, exit 2).
@@ -1367,13 +1364,13 @@ fn f7_sandbox_blob_isolation_copy_only_create_new_and_static_out_binding() {
       ]
     }"#;
     let err = parse_manifest(bad_out.as_bytes(), &limits)
-        .expect_err("F7 must statically reject --out pointing to dependency output");
+        .expect_err("must statically reject --out pointing to dependency output");
     assert_eq!(err.code, ErrorCode::InvalidArgv);
     assert_eq!(err.exit_code().as_u8(), 2);
 
     // 2. Runtime staging copies CAS blobs (distinct inode) and create_new prevents overwriting staged dep.
-    let ws = temp_dir("mtc-f7-ws");
-    let cas_dir = temp_dir("mtc-f7-cas");
+    let ws = temp_dir("mtc-sbcopy-ws");
+    let cas_dir = temp_dir("mtc-sbcopy-cas");
     write_file(ws.path(), "src/a.txt", b"immutable-cas-payload\n");
     let m = parse_manifest(
         br#"{
@@ -1399,7 +1396,7 @@ fn f7_sandbox_blob_isolation_copy_only_create_new_and_static_out_binding() {
     let cas_meta = fs::metadata(&cas_blob).unwrap();
 
     // Stage into a sandbox via stage_cas_blob_by_copy and verify inode != CAS blob inode.
-    let sb = temp_dir("mtc-f7-sb");
+    let sb = temp_dir("mtc-sbcopy-sb");
     let dep_rel = RelPath::parse("out/dep.txt").unwrap();
     stage_cas_blob_by_copy(
         &cas,
@@ -1416,7 +1413,7 @@ fn f7_sandbox_blob_isolation_copy_only_create_new_and_static_out_binding() {
     assert_ne!(
         (staged_meta.dev(), staged_meta.ino()),
         (cas_meta.dev(), cas_meta.ino()),
-        "F7: staged sandbox file must NEVER hard-link a CAS blob"
+        "staged sandbox file must NEVER hard-link a CAS blob"
     );
 
     // Even if someone mutates the staged sandbox file directly, CAS blob stays 100% untouched!
@@ -1446,7 +1443,7 @@ fn f7_sandbox_blob_isolation_copy_only_create_new_and_static_out_binding() {
     assert!(verify_cas(&cas, &limits).unwrap().is_ok());
 
     // Also verify post-action runtime checks catch ERR_UNDECLARED_OUTPUT and ERR_MISSING_OUTPUT.
-    let sb2 = temp_dir("mtc-f7-post");
+    let sb2 = temp_dir("mtc-sbcopy-post");
     write_file(sb2.path(), "out/a.txt", b"ok");
     write_file(sb2.path(), "out/stray.txt", b"extra");
     let u_err = verify_sandbox_outputs(
@@ -1570,11 +1567,11 @@ fn build_multi_task_manifest_json(prefix: &str, count: usize) -> String {
 }
 
 #[test]
-fn b2a_concurrent_verify_cas_alongside_multi_task_run() {
+fn concurrent_verify_cas_alongside_multi_task_run() {
     let limits = ResourceLimits::default();
-    let ws = temp_dir("mtc-b2a-ws");
-    let cas_dir = temp_dir("mtc-b2a-cas");
-    let man_dir = temp_dir("mtc-b2a-man");
+    let ws = temp_dir("mtc-concverify-ws");
+    let cas_dir = temp_dir("mtc-concverify-cas");
+    let man_dir = temp_dir("mtc-concverify-man");
 
     // Seed workspace and initialize CAS with 1 warm-up task.
     write_file(ws.path(), "src/seed_000.txt", b"seed\n");
@@ -1686,13 +1683,13 @@ fn b2a_concurrent_verify_cas_alongside_multi_task_run() {
     assert!(cli_scans.load(Ordering::Relaxed) >= 1);
     assert!(
         lib_errs.is_empty(),
-        "B2(a) concurrent library verify_cas reported {} false failures (first: {})",
+        "concurrent library verify_cas reported {} false failures (first: {})",
         lib_errs.len(),
         lib_errs[0]
     );
     assert!(
         cli_errs.is_empty(),
-        "B2(a) concurrent CLI verify-cas reported {} false failures (first: {})",
+        "concurrent CLI verify-cas reported {} false failures (first: {})",
         cli_errs.len(),
         cli_errs[0]
     );
@@ -1704,11 +1701,11 @@ fn b2a_concurrent_verify_cas_alongside_multi_task_run() {
 }
 
 #[test]
-fn b2b_concurrent_first_run_processes_on_uninitialized_cas() {
+fn concurrent_first_run_processes_on_uninitialized_cas() {
     let limits = ResourceLimits::default();
-    let ws = temp_dir("mtc-b2b-ws");
-    let man_dir = temp_dir("mtc-b2b-man");
-    let cas_parent = temp_dir("mtc-b2b-cas-parent");
+    let ws = temp_dir("mtc-concinit-ws");
+    let man_dir = temp_dir("mtc-concinit-man");
+    let cas_parent = temp_dir("mtc-concinit-cas-parent");
 
     for i in 0..8usize {
         write_file(
@@ -1780,7 +1777,7 @@ fn b2b_concurrent_first_run_processes_on_uninitialized_cas() {
         }
         assert!(
             failures.is_empty(),
-            "B2(b) concurrent first-run race failed ({}/{}): {}",
+            "concurrent first-run race failed ({}/{}): {}",
             failures.len(),
             workers,
             failures.join("; ")
@@ -1794,10 +1791,10 @@ fn b2b_concurrent_first_run_processes_on_uninitialized_cas() {
 }
 
 #[test]
-fn n7_max_action_bytes_exact_boundary_and_replace_literal_golden() {
+fn max_action_bytes_exact_boundary_and_replace_literal_golden() {
     let default_limits = ResourceLimits::default();
-    let ws = temp_dir("mtc-n7-ws");
-    let cas_dir = temp_dir("mtc-n7-cas");
+    let ws = temp_dir("mtc-actexact-ws");
+    let cas_dir = temp_dir("mtc-actexact-cas");
     write_file(ws.path(), "src/a.txt", b"hello\n");
 
     let manifest = parse_manifest(
@@ -1914,7 +1911,7 @@ fn n7_max_action_bytes_exact_boundary_and_replace_literal_golden() {
     assert_eq!(dec_err.code, ErrorCode::CasCorrupt);
     assert_eq!(dec_err.exit_code().as_u8(), 1);
 
-    let fresh_cas_dir = temp_dir("mtc-n7-over-cas");
+    let fresh_cas_dir = temp_dir("mtc-actexact-over-cas");
     let fresh_cas = CasStore::open(fresh_cas_dir.path());
     let write_err = run_dag(
         ws.path(),
@@ -1979,7 +1976,7 @@ fn n7_max_action_bytes_exact_boundary_and_replace_literal_golden() {
     // 3. Golden vectors for successful `builtin:replace --to <literal>` (non-empty, empty deletion,
     // and non-overlapping left-to-right match semantics).
     let run_replace = |input: &[u8], from: &str, to: &str| -> Vec<u8> {
-        let sb = temp_dir("mtc-n7-rep-sb");
+        let sb = temp_dir("mtc-actexact-rep-sb");
         write_file(sb.path(), "in.txt", input);
         let parsed = parse_builtin_argv(&[
             "builtin:replace".to_owned(),
@@ -2012,11 +2009,11 @@ fn n7_max_action_bytes_exact_boundary_and_replace_literal_golden() {
 }
 
 #[test]
-fn n3_dag_tree_fanout_amplification_bounded_by_declared_outputs() {
+fn dag_tree_fanout_amplification_bounded_by_declared_outputs() {
     let limits = ResourceLimits::default();
-    let ws = temp_dir("mtc-n3-ws");
-    let cas_dir = temp_dir("mtc-n3-cas");
-    let man_dir = temp_dir("mtc-n3-man");
+    let ws = temp_dir("mtc-fanout-ws");
+    let cas_dir = temp_dir("mtc-fanout-cas");
+    let man_dir = temp_dir("mtc-fanout-man");
     write_file(ws.path(), "src/a.txt", b"x\n");
     let raw_manifest = br#"{
       "schema": "mtc.manifest.v1",
@@ -2097,8 +2094,8 @@ fn n3_dag_tree_fanout_amplification_bounded_by_declared_outputs() {
     .unwrap();
 
     // Run black-box CLI `plan` under a strict 5-second watchdog so unpatched fanout fails fast.
-    let out_file = man_dir.path().join("n3-stdout.txt");
-    let err_file = man_dir.path().join("n3-stderr.txt");
+    let out_file = man_dir.path().join("fanout-stdout.txt");
+    let err_file = man_dir.path().join("fanout-stderr.txt");
     let budget = Duration::from_secs(5);
     let started = Instant::now();
     let mut child = Command::new(bin_path())
@@ -2115,17 +2112,17 @@ fn n3_dag_tree_fanout_amplification_bounded_by_declared_outputs() {
         .stdout(Stdio::from(File::create(&out_file).unwrap()))
         .stderr(Stdio::from(File::create(&err_file).unwrap()))
         .spawn()
-        .expect("spawn CLI for N3 DAG-tree fanout");
+        .expect("spawn CLI for DAG-tree fanout");
 
     let status = loop {
-        if let Some(st) = child.try_wait().expect("try_wait N3 child") {
+        if let Some(st) = child.try_wait().expect("try_wait fanout child") {
             break st;
         }
         if started.elapsed() > budget {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
-                "N3 regression: DAG-tree fanout walk exceeded {:?} budget instead of stopping at task.outputs.len()",
+                "DAG-tree fanout walk exceeded {:?} budget instead of stopping at task.outputs.len()",
                 budget
             );
         }
@@ -2148,10 +2145,10 @@ fn n3_dag_tree_fanout_amplification_bounded_by_declared_outputs() {
 }
 
 #[test]
-fn n5_walk_tree_respects_custom_limits() {
+fn walk_tree_respects_custom_limits() {
     let default_limits = ResourceLimits::default();
-    let ws = temp_dir("mtc-n5-ws");
-    let cas_dir = temp_dir("mtc-n5-cas");
+    let ws = temp_dir("mtc-treelim-ws");
+    let cas_dir = temp_dir("mtc-treelim-cas");
     write_file(ws.path(), "src/a.txt", b"ok\n");
     let manifest = parse_manifest(
         br#"{
@@ -2177,7 +2174,7 @@ fn n5_walk_tree_respects_custom_limits() {
         ..ResourceLimits::default()
     };
     let err = plan_dag(ws.path(), &cas, &manifest, &tight)
-        .expect_err("N5: walk_and_verify_tree must enforce passed limits.max_path_bytes");
+        .expect_err("walk_and_verify_tree must enforce passed limits.max_path_bytes");
     assert_eq!(err.code, ErrorCode::CasCorrupt);
     assert_eq!(err.exit_code().as_u8(), 1);
 }

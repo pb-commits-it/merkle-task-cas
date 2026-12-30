@@ -13,6 +13,8 @@ description = "Deterministic Merkle-DAG task runner, content-addressed storage (
 
 [features]
 default = []
+# Test-only fault-injection variants for verifying test discrimination in debug builds.
+# Forbidden in release builds via compile_error! in src/lib.rs (unrelated to cargo-mutants).
 mutants = []
 
 [dependencies]

@@ -5,6 +5,8 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 ## Architecture
 
 - `src/sha256.rs` — Pure-stdlib streaming FIPS 180-4 SHA-256 and `Digest([u8; 32])`.
+- `src/error.rs` — Stable CLI `ExitCode` (0–3), 40 `ERR_*` `ErrorCode` variants with 1:1 exit-code mapping, and structured `MtcError`.
+- `src/limits.rs` — Compile-time default resource caps (`MAX_*`) and runtime-configurable `ResourceLimits`.
 - `src/json.rs` — Iterative, stack-bounded strict RFC 8259 parser (rejecting UTF-8 BOM, invalid UTF-8, lone UTF-16 surrogates, and decoded duplicate keys in O(n) time) and canonical UTF-8-sorted serializer.
 - `src/path.rs` — Printable-ASCII `RelPath` validator (`0x20..=0x7E`), `.git`/`.hg` reservation, `--cas` exclusion, per-target `O_NOFOLLOW | O_NONBLOCK` safe open with startup `ELOOP` kernel self-test, and private `0o700` `create_dir` RAII sandboxes.
 - `src/merkle.rs` — Prefix-free binary wire codecs for `MTC1:blob\0`, `MTC1:tree\0`, `MTC1:action\0`, and `MTC1:receipt\0` with strict canonical decoding and `2 MiB` `MAX_ACTION_BYTES` write/read consistency.
@@ -15,6 +17,132 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 - `src/engine.rs` — Orchestration for `plan`, `run`, and total 3-pass `audit-hermetic` (32/32 pass-outcome states classified).
 - `src/cli.rs` — Zero-dependency `OsString` CLI parser and canonical `--json` / human formatters with explicit `io::Write` error propagation.
 
+## Quick Start
+
+Build the release binary and run a 5-task diamond incremental workflow in a scratch directory:
+
+```bash
+cargo build --offline --locked --release
+BIN=./target/release/merkle-task-cas
+DEMO=$(mktemp -d)
+mkdir -p "$DEMO/ws/src"
+
+printf '# hdr v1\n' > "$DEMO/ws/src/hdr.txt"
+printf 'left\n' > "$DEMO/ws/src/left.txt"
+printf 'right\n' > "$DEMO/ws/src/right.txt"
+printf 'side-data\n' > "$DEMO/ws/src/side.txt"
+
+cat > "$DEMO/manifest.json" <<'JSON'
+{
+  "schema": "mtc.manifest.v1",
+  "tasks": [
+    {
+      "id": "leaf_hdr",
+      "deps": [],
+      "inputs": ["src/hdr.txt"],
+      "outputs": ["out/hdr.txt"],
+      "env": {},
+      "argv": ["builtin:copy", "--in", "src/hdr.txt", "--out", "out/hdr.txt"]
+    },
+    {
+      "id": "mid_left",
+      "deps": ["leaf_hdr"],
+      "inputs": ["src/left.txt"],
+      "outputs": ["out/left.txt"],
+      "env": {"LANE": "L"},
+      "argv": ["builtin:concat", "--in", "out/hdr.txt", "--in", "src/left.txt", "--out", "out/left.txt"]
+    },
+    {
+      "id": "mid_right",
+      "deps": ["leaf_hdr"],
+      "inputs": ["src/right.txt"],
+      "outputs": ["out/right.txt"],
+      "env": {"LANE": "R"},
+      "argv": ["builtin:concat", "--in", "out/hdr.txt", "--in", "src/right.txt", "--out", "out/right.txt"]
+    },
+    {
+      "id": "app_bundle",
+      "deps": ["mid_right", "mid_left"],
+      "inputs": [],
+      "outputs": ["out/bundle.txt"],
+      "env": {},
+      "argv": ["builtin:concat", "--sep", "---\n", "--in", "out/left.txt", "--in", "out/right.txt", "--out", "out/bundle.txt"]
+    },
+    {
+      "id": "side_report",
+      "deps": [],
+      "inputs": ["src/side.txt"],
+      "outputs": ["out/side.txt"],
+      "env": {},
+      "argv": ["builtin:copy", "--in", "src/side.txt", "--out", "out/side.txt"]
+    }
+  ]
+}
+JSON
+
+# 1. Cold run: 5 executed, 0 cache hits
+"$BIN" run --workspace "$DEMO/ws" --manifest "$DEMO/manifest.json" --json
+
+# 2. Warm run: 0 executed, 5 cache hits
+"$BIN" run --workspace "$DEMO/ws" --manifest "$DEMO/manifest.json" --json
+
+# 3. Edit src/hdr.txt -> plan shows 1 dirty_direct, 3 dirty_transitive, 1 cache_hit
+printf '# hdr v2\n' > "$DEMO/ws/src/hdr.txt"
+"$BIN" plan --workspace "$DEMO/ws" --manifest "$DEMO/manifest.json"
+
+# 4. Incremental run: 4 executed, 1 cache hit (side_report)
+"$BIN" run --workspace "$DEMO/ws" --manifest "$DEMO/manifest.json" --json
+
+# 5. End-to-end CAS integrity verification and 3-pass hermeticity audit
+"$BIN" verify-cas --cas "$DEMO/ws/.mtc-cas"
+"$BIN" audit-hermetic --workspace "$DEMO/ws" --manifest "$DEMO/manifest.json"
+
+rm -rf "$DEMO"
+```
+
+## Manifest Format
+
+Manifests are strict RFC 8259 UTF-8 JSON documents (no UTF-8 BOM, no lone UTF-16 surrogates, no duplicate keys after Unicode escape decoding):
+
+- Top-level object keys (exact allowlist):
+  - `schema`: must be `"mtc.manifest.v1"`.
+  - `tasks`: array of task objects (at most `MAX_TASKS`).
+- Per-task object keys (exact allowlist):
+  - `id`: unique task identifier matching `[A-Za-z0-9._-]{1,128}`.
+  - `deps`: array of distinct upstream task IDs defined in the same manifest.
+  - `inputs`: array of workspace-relative `RelPath` source files.
+  - `outputs`: non-empty array of workspace-relative `RelPath` outputs produced by the task.
+  - `env`: object mapping environment keys matching `[A-Za-z_][A-Za-z0-9_]{0,127}` to string values.
+  - `argv`: non-empty array starting with a `builtin:*` operator followed by its static flags and operands.
+- `RelPath` grammar: printable ASCII (`0x20..=0x7E`), POSIX `/` separators only (no `\`), relative (no leading or trailing `/`, no empty components, no `.` or `..`), bounded by `MAX_PATH_BYTES`, `MAX_PATH_DEPTH`, and `MAX_COMPONENT_BYTES`.
+
+Static validation executes in deterministic 10-rule precedence (`src/manifest.rs`):
+
+1. **Rule 1:** Top-level and per-task schema, known-field allowlist, non-empty `outputs`/`argv`, and per-task resource caps.
+2. **Rule 2:** Task ID syntax/uniqueness, env key syntax, and built-in `argv` operator/flag shape only (path operands are validated in Rule 4).
+3. **Rule 3:** Dependency existence (`ERR_UNKNOWN_DEP`) and within-task uniqueness (`ERR_DUPLICATE_DEP`).
+4. **Rule 4:** Manifest-wide staged path checks across `inputs`, `outputs`, and `argv` path operands: (a) lexical `RelPath` syntax, (b) `.git`/`.hg` reservation under ASCII case-folding, and (c) active `--cas` directory exclusion under ASCII case-folding.
+5. **Rule 5:** Within-list `inputs` and `outputs` uniqueness under ASCII case-folding (`ERR_DUPLICATE_PATH`).
+6. **Rule 6:** Cross-task output disjointness, including file/directory prefix overlap under ASCII case-folding (`ERR_OVERLAPPING_OUTPUT`).
+7. **Rule 7:** Same-task input/output overlap (`ERR_SELF_IO_OVERLAP`), followed by forbidding generated outputs of other tasks in `inputs` (`ERR_GENERATED_PATH_IN_INPUTS`; consume generated files through `deps`).
+8. **Rule 8:** Remaining file/directory prefix collisions, cross-case path collisions, and directory-prefix ASCII case-folding collisions (`ERR_PATH_CONFLICT`), plus static binding requiring every `--out` operand to appear in `task.outputs` (`ERR_INVALID_ARGV`).
+9. **Rule 9:** DAG acyclicity via deterministic Kahn lexicographical topological sort (`ERR_TASK_CYCLE` with canonical cycle witness).
+10. **Rule 10:** Manifest-wide unique I/O path cap (`MAX_TOTAL_IO_FILES`).
+
+## Built-in Actions
+
+Every task executes inside a private `0o700` per-task sandbox containing only its declared workspace `inputs` and copied outputs of its direct `deps`. New outputs are created via `create_new(true)` (`O_EXCL`) and verified against `task.outputs`.
+
+| Operator | Flags | Behavior |
+|---|---|---|
+| `builtin:copy` | `--in <path>` (req), `--out <path>` (req), `--exec` (opt) | Copies a single input file byte-for-byte to `--out`; sets executable mode (`0o755`) when `--exec` is supplied, otherwise regular mode (`0o644`). |
+| `builtin:concat` | `--in <path>` (rep), `--in-if-exists <path>` (rep), `--sep <str>` (opt), `--out <path>` (req) | Concatenates at least one `--in` or `--in-if-exists` operand in argv order, inserting `--sep` between present files; missing `--in-if-exists` paths are skipped. |
+| `builtin:replace` | `--in <path>` (req), `--from <non-empty>` (req), `--to <str>` or `--to-env <KEY>` (mutually exclusive, req), `--out <path>` (req) | Replaces all occurrences of `--from` in a UTF-8 input file with literal `--to` or declared task env variable `--to-env` (bounded by `MAX_REPLACE_EXPANSION`). |
+| `builtin:sort-lines` | `--in <path>` (req), `--unique` (opt), `--out <path>` (req) | Splits a UTF-8 input file on `\n` (up to `MAX_SORT_LINES`), sorts lines in ascending raw UTF-8 byte order, deduplicates if `--unique` is set, and writes `\n`-terminated output. |
+| `builtin:hash-manifest` | `--in <path>` (req, rep), `--out <path>` (req) | Deduplicates and sorts `--in` paths lexicographically, computes FIPS 180-4 SHA-256 of each file, and writes `<64hex>  <path>\n` lines. |
+| `builtin:count-bytes` | `--in <path>` (req), `--mode full\|bytes-only` (opt, default `full`), `--out <path>` (req) | Emits canonical JSON `{"bytes":N,"lines":L,"sha256":"..."}` (`full`) or `{"bytes":N}` (`bytes-only`) followed by `\n`. |
+| `builtin:audit-nondet` | `--in <path>` (req), `--mode run-nonce\|sandbox-path` (req), `--out <path>` (req) | Test/audit probe that copies `--in` and appends either `nonce=<run_nonce>\n` or `root=<sandbox_root>\n` to exercise non-determinism detection. |
+
 ## CLI Usage
 
 ```text
@@ -23,6 +151,43 @@ merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>]
 merkle-task-cas verify-cas     --cas <dir> [--json]
 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]
 ```
+
+Additional flags and options:
+
+- `-h`, `--help` — Print usage text to stdout and exit `0`.
+- `-V`, `--version` — Print `merkle-task-cas <version>` to stdout and exit `0`.
+- `--cas <dir>` — Override the default CAS directory (`<workspace>/.mtc-cas`). When `--cas` lies outside `--workspace`, `<workspace>/.mtc-cas` is not excluded.
+- `--no-cache` (`run` only) — Force re-execution of every task and verify receipt determinism against any existing cached receipt.
+- `--cas-only` (`run` only) — Commit task outputs to the CAS without materializing outputs into `--workspace`.
+- `--json` — Emit canonical single-line JSON on stdout for command results and canonical `mtc.error.v1` JSON on stderr for errors.
+
+## Exit Codes
+
+Every `ERR_*` error code maps 1:1 to a stable exit code (`src/error.rs`):
+
+| Exit Code | Meaning | Representative Error Codes |
+|---|---|---|
+| `0` | Success | — |
+| `1` | Domain, CAS integrity, or hermeticity failure | `ERR_CAS_CORRUPT`, `ERR_UNDECLARED_INPUT`, `ERR_NONDETERMINISTIC_ACTION`, `ERR_INPUT_NOT_FOUND`, `ERR_MISSING_ENV`, `ERR_ACTION_FAILED`, `ERR_MISSING_OUTPUT`, `ERR_UNDECLARED_OUTPUT` |
+| `2` | CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap | `ERR_CLI_USAGE`, `ERR_JSON_*`, `ERR_UNKNOWN_ACTION`, `ERR_TASK_CYCLE`, `ERR_RESERVED_PATH`, `ERR_PATH_IN_CAS`, `ERR_PATH_CONFLICT`, `ERR_CAS_VERSION_MISMATCH`, `ERR_SYMLINK_FORBIDDEN`, `ERR_RESOURCE_LIMIT` |
+| `3` | OS I/O or atomic CAS persistence error | `ERR_IO`, `ERR_CAS_WRITE_FAILED` |
+
+Canonical JSON schemas:
+
+| Schema | Surface | Key Fields |
+|---|---|---|
+| `mtc.plan.v1` | `plan --json` (stdout) | `schema`, `order`, `tasks[]` (`task_id`, `status`, `action_digest`, `cached_output_tree`, `dirty_deps`) |
+| `mtc.run.v1` | `run --json` (stdout) | `schema`, `order`, `summary` (`executed`, `cache_hits`), `tasks[]` (`task_id`, `status`, `action_digest`, `input_tree_digest`, `output_tree_digest`, `receipt_sha256`) |
+| `mtc.verify-cas.v1` | `verify-cas --json` (stdout) | `schema`, `status`, `blobs`, `trees`, `actions`, `receipts`, `total_bytes`, `tmp_leftovers`, `corrupt[]` (`object`, `reason`) |
+| `mtc.audit.v1` | `audit-hermetic --json` (stdout) | `schema`, `status`, `error_code`, `order`, `tasks[]` (`task_id`, `verdict`, `error_code`, `pass1_code`, `detail`) |
+| `mtc.error.v1` | Any failing `--json` command (stderr) | `schema`, `code`, `exit_code`, `detail` (plus optional `cycle`, `object`, `pass1_code`) |
+| `mtc.receipt.v1` | On-disk `<cas>/actions/sha256/<h[0..2]>/<h[2..4]>/<64hex>.receipt` | `schema`, `action_digest`, `output_tree_digest`, `exit_code`, `output_file_count`, `output_total_bytes`, `receipt_sha256` |
+
+## Supported Platforms
+
+- **Operating systems & architectures:** Unix-only — **Linux (`x86_64`, `aarch64`)** and **macOS (`x86_64`, `aarch64`)**.
+- **Rust toolchain:** Rust `edition = "2024"`, MSRV **`1.85.0`**, zero external dependencies.
+- **Fail-closed platform gate:** `src/path.rs` pins architecture-specific `O_NOFOLLOW | O_NONBLOCK` constants and rejects unsupported targets at compile time via `compile_error!`, backed by a per-process startup `ELOOP` kernel self-test that verifies symlinks fail closed.
 
 ## CAS Layout & Resource Limits
 
@@ -58,8 +223,20 @@ Default resource caps (`src/limits.rs`):
 | `MAX_ACTION_BYTES` / `MAX_RECEIPT_BYTES` | `2 MiB` (`2_097_152` B) / `4 KiB` (`4_096` B) |
 | `MAX_CAS_OBJECTS` / `MAX_CAS_TOTAL_BYTES` | `65_536` / `512 MiB` |
 | `MAX_WORKSPACE_SCAN_FILES` / `MAX_WORKSPACE_SCAN_BYTES` / `MAX_AUDIT_TOTAL_BYTES` | `4_096` / `64 MiB` / `256 MiB` |
+| `MAX_VERSION_FILE_BYTES` | `64` B |
 
 ## Verification
+
+Run the offline, archive-safe verification and security scripts:
+
+```bash
+./scripts/verify.sh                  # Full format, clippy, rustdoc, compile-fail, test, smoke, and optional MSRV 1.85.0 matrix
+./scripts/verify.sh --require-msrv   # Same matrix, failing closed if Rust 1.85.0 is not installed
+./scripts/security.sh                # Surface allowlist, supply-chain, secret/PII/encoding sweep, optional gitleaks, and release_hygiene tests
+./scripts/security.sh --require-gitleaks
+```
+
+Or run individual Cargo commands directly:
 
 ```bash
 cargo fmt --check
@@ -72,12 +249,18 @@ cargo build --offline --locked --release
 cargo +1.85.0 test --offline --locked
 ```
 
+Notes:
+
+- **Test-only `mutants` feature:** `mutants` enables `#[doc(hidden)]` fault-injection variants used solely to confirm that the test suite detects broken framing, scheduling, verification, and hermeticity logic in debug builds. It is unrelated to `cargo-mutants` and is rejected in `--release` builds by `compile_error!` in `src/lib.rs`.
+- **Filesystem fsync timing:** The 1,599-task `MAX_ACTION_BYTES` boundary integration test exercises crash-safe `sync_all` commits for thousands of CAS objects, so its wall-clock time scales with host filesystem fsync latency (typically ~30–200 s in debug builds vs ~25 s in release builds on ext4).
+
 ## Threat Model & Boundaries
 
 - Zero network access, zero third-party crates, zero `unsafe` code, and zero arbitrary process spawning (`std::process::Command` is never called in library or CLI code).
 - Manifests are restricted to the closed `builtin:*` registry and cannot target `.git`, `.hg`, or the active `--cas` directory under ASCII case-folding.
 - **Workspace overwrite scope:** An untrusted manifest can overwrite existing regular files inside `--workspace` outside `.git`, `.hg`, and the active `--cas` (for example build scripts or project configuration files) whenever `run` materializes declared `outputs` without `--cas-only`. Output materialization walks parent components without following symlinks, refuses symlinks/directories/special files at target paths, and atomically replaces existing regular files by copying verified CAS blobs via `O_EXCL` staging + `rename` (never hard-linking CAS blobs into the workspace).
 - Residual boundaries: concurrent same-UID intermediate directory rename races inside a live `--workspace` require OS-level mount isolation; unkeyed local CAS integrity detects bit-rot, dangling refs, and partial writes while privileged same-UID full-CAS recomputation requires cryptographic receipt signing, which is not implemented.
+- **Reporting security issues:** Report vulnerabilities privately via GitHub Private Vulnerability Reporting / Security Advisories on the repository rather than opening a public issue.
 
 ## License
 

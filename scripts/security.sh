@@ -13,7 +13,7 @@ for arg in "$@"; do
   esac
 done
 
-ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 MTC_SEC_TMP=$(mktemp -d "${TMPDIR:-/tmp}/mtc-security.XXXXXX")
 OWNED_TARGET_DIR=""
 

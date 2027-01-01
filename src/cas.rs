@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::error::{ErrorCode, MtcError};
+use crate::gc::{
+    self, CasWriterLease, LockFileState, LockLiveness, decode_gc_journal_strict, decode_pin_strict,
+    is_valid_pin_name,
+};
 use crate::limits::{MAX_VERSION_FILE_BYTES, ResourceLimits};
 use crate::merkle::{
     self, ModeTag, Receipt, TreeEntry, decode_action_strict, decode_receipt_strict,
@@ -52,7 +56,55 @@ pub struct CasVerifyReport {
     pub receipts: usize,
     pub total_bytes: u64,
     pub tmp_leftovers: usize,
+    pub pending_gc_journal: bool,
+    pub stale_gc_lock: bool,
     pub corrupt: Vec<CorruptEntry>,
+}
+
+/// Crate-private lease-bound handle guaranteeing internal CAS mutators hold a live
+/// `CasWriterLease`.
+pub(crate) struct CasWriterHandle<'a> {
+    store: &'a CasStore,
+    canon: &'a Path,
+}
+
+impl CasWriterHandle<'_> {
+    pub(crate) fn put_blob_from_file(
+        &self,
+        digest: Digest,
+        src_path: &Path,
+        expected_len: u64,
+        limits: &ResourceLimits,
+    ) -> Result<PutStatus, MtcError> {
+        self.store
+            .put_blob_from_file(self.canon, digest, src_path, expected_len, limits)
+    }
+
+    pub(crate) fn put_tree(
+        &self,
+        digest: Digest,
+        bytes: &[u8],
+        limits: &ResourceLimits,
+    ) -> Result<PutStatus, MtcError> {
+        self.store.put_tree(self.canon, digest, bytes, limits)
+    }
+
+    pub(crate) fn put_action(
+        &self,
+        digest: Digest,
+        bytes: &[u8],
+        limits: &ResourceLimits,
+    ) -> Result<PutStatus, MtcError> {
+        self.store.put_action(self.canon, digest, bytes, limits)
+    }
+
+    pub(crate) fn put_receipt(
+        &self,
+        receipt: &Receipt,
+        limits: &ResourceLimits,
+    ) -> Result<PutStatus, MtcError> {
+        self.store.put_receipt(self.canon, receipt, limits)
+    }
 }
 
 impl CasVerifyReport {
@@ -88,6 +140,21 @@ impl CasStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Invalidates cached O(1) object-count and total-byte counters so the next write rescans disk
+    /// (invoked after GC reclamation).
+    pub fn invalidate_counters(&self) {
+        self.counters_loaded.store(false, Ordering::Release);
+        self.object_count.store(0, Ordering::Relaxed);
+        self.total_bytes.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn writer<'a>(&'a self, lease: &'a CasWriterLease) -> CasWriterHandle<'a> {
+        CasWriterHandle {
+            store: self,
+            canon: lease.canon_root(),
+        }
     }
 
     /// Inspects CAS `VERSION` and initialization state without writing to disk.
@@ -755,6 +822,9 @@ impl CasStore {
 
     /// Atomically commits a verified `.blob` file into CAS from a source path (streaming 64 KiB
     /// buffer, O_EXCL staging, sync_all, non-clobbering hard_link).
+    ///
+    /// Library callers writing directly to a shared CAS store must hold a live [`CasWriterLease`]
+    /// to prevent overlapping with concurrent garbage collection.
     pub fn put_blob_from_file(
         &self,
         canon: &Path,
@@ -838,6 +908,8 @@ impl CasStore {
     }
 
     /// Atomically commits a canonical `.tree` object.
+    ///
+    /// Library callers writing directly to a shared CAS store must hold a live [`CasWriterLease`].
     pub fn put_tree(
         &self,
         canon: &Path,
@@ -867,6 +939,8 @@ impl CasStore {
     }
 
     /// Atomically commits a canonical `.action` object (enforcing `MAX_ACTION_BYTES` on write).
+    ///
+    /// Library callers writing directly to a shared CAS store must hold a live [`CasWriterLease`].
     pub fn put_action(
         &self,
         canon: &Path,
@@ -902,6 +976,8 @@ impl CasStore {
     /// Atomically commits a canonical `.receipt` JSON object (strictly LAST in commit order).
     /// Fails closed with `ERR_NONDETERMINISTIC_ACTION` if an existing valid receipt maps the
     /// same `action_digest` to a differing `output_tree_digest`.
+    ///
+    /// Library callers writing directly to a shared CAS store must hold a live [`CasWriterLease`].
     pub fn put_receipt(
         &self,
         canon: &Path,
@@ -1117,6 +1193,8 @@ pub fn verify_cas_mutant_size_only(
         receipts: 0,
         total_bytes: 0,
         tmp_leftovers: count_tmp_leftovers(&canon)?,
+        pending_gc_journal: false,
+        stale_gc_lock: false,
         corrupt: Vec::new(),
     };
 
@@ -1202,6 +1280,20 @@ fn verify_cas_inner(
     let mut valid_actions: BTreeSet<Digest> = BTreeSet::new();
     let mut corrupt_actions: BTreeSet<Digest> = BTreeSet::new();
     let mut valid_receipts: Vec<Receipt> = Vec::new();
+    let mut pending_gc_journal = false;
+    let mut stale_gc_lock = false;
+
+    // Snapshot GC epoch and inspect journal/ BEFORE walking CAS objects so active GC fails closed
+    // with ERR_CAS_LOCKED (exit 3) while dead post-crash locks and valid pending journals are
+    // reported non-destructively so integrity verification still runs across every crash point.
+    let epoch_before = gc::read_gc_epoch(canon)?;
+    inspect_journal_for_verify(
+        canon,
+        limits,
+        &mut pending_gc_journal,
+        &mut stale_gc_lock,
+        &mut corrupt,
+    )?;
 
     // Check dedicated sandboxes/ dir for symlinks/special files without marking intact CAS corrupt.
     check_sandboxes_dir_hygiene(canon)?;
@@ -1212,10 +1304,19 @@ fn verify_cas_inner(
     // receipts first guarantees every child object of every listed receipt already exists on disk
     // before we walk objects/sha256/.
     let actions_root = canon.join("actions").join("sha256");
-    if let Some(files) = walk_cas_area_if_present(&actions_root)? {
+    if let Some(files) = walk_cas_area_if_present_epoch(canon, &actions_root, epoch_before, limits)?
+    {
         for path in files {
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")))?;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    check_gc_interference(canon, epoch_before, limits)?;
+                    return Err(MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")));
+                }
+                Err(e) => {
+                    return Err(MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")));
+                }
+            };
             total_objects = total_objects.saturating_add(1);
             total_bytes = total_bytes.saturating_add(meta.len());
             if total_objects > limits.max_cas_objects || total_bytes > limits.max_cas_total_bytes {
@@ -1280,10 +1381,19 @@ fn verify_cas_inner(
 
     // Walk objects/sha256/ AFTER actions/sha256/.
     let objects_root = canon.join("objects").join("sha256");
-    if let Some(files) = walk_cas_area_if_present(&objects_root)? {
+    if let Some(files) = walk_cas_area_if_present_epoch(canon, &objects_root, epoch_before, limits)?
+    {
         for path in files {
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")))?;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    check_gc_interference(canon, epoch_before, limits)?;
+                    return Err(MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")));
+                }
+                Err(e) => {
+                    return Err(MtcError::new(ErrorCode::Io, format!("lstat failed: {e}")));
+                }
+            };
             total_objects = total_objects.saturating_add(1);
             total_bytes = total_bytes.saturating_add(meta.len());
             if total_objects > limits.max_cas_objects || total_bytes > limits.max_cas_total_bytes {
@@ -1485,6 +1595,21 @@ fn verify_cas_inner(
         }
     }
 
+    // Verify <cas>/pins/ reachability pin-sets (strict decode, case-fold uniqueness, and root presence).
+    let valid_receipt_actions: BTreeSet<Digest> =
+        valid_receipts.iter().map(|r| r.action_digest).collect();
+    verify_pins_dir(
+        cas,
+        canon,
+        limits,
+        &valid_receipt_actions,
+        &valid_actions,
+        &mut corrupt,
+    )?;
+
+    // Post-walk GC concurrency guard: fail closed with ERR_CAS_LOCKED if GC ran or became active.
+    check_gc_interference(canon, epoch_before, limits)?;
+
     Ok(CasVerifyReport {
         blobs,
         trees,
@@ -1492,8 +1617,411 @@ fn verify_cas_inner(
         receipts,
         total_bytes,
         tmp_leftovers,
+        pending_gc_journal,
+        stale_gc_lock,
         corrupt: corrupt.into_iter().collect(),
     })
+}
+
+fn check_gc_interference(
+    canon: &Path,
+    epoch_before: u64,
+    limits: &ResourceLimits,
+) -> Result<(), MtcError> {
+    if let LockFileState::Valid {
+        record,
+        liveness: LockLiveness::Live | LockLiveness::Unknown,
+        ..
+    } = gc::inspect_lock_file(canon, &["journal", "gc.lock"], limits)?
+    {
+        return Err(MtcError::new(
+            ErrorCode::CasLocked,
+            format!(
+                "CAS GC lock active or unknown liveness for pid {} during verify-cas",
+                record.pid
+            ),
+        ));
+    }
+    if let LockFileState::Valid {
+        record,
+        liveness: LockLiveness::Live | LockLiveness::Unknown,
+        ..
+    } = gc::inspect_lock_file(canon, &["journal", "gc.lock.reclaim"], limits)?
+    {
+        return Err(MtcError::new(
+            ErrorCode::CasLocked,
+            format!(
+                "CAS GC reclaim breaker active or unknown liveness for pid {} during verify-cas",
+                record.pid
+            ),
+        ));
+    }
+    let epoch_after = gc::read_gc_epoch(canon)?;
+    if epoch_after != epoch_before {
+        return Err(MtcError::new(
+            ErrorCode::CasLocked,
+            format!(
+                "CAS gc.epoch changed during verify-cas ({epoch_before} -> {epoch_after}); concurrent GC detected"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_journal_for_verify(
+    canon: &Path,
+    limits: &ResourceLimits,
+    pending_gc_journal: &mut bool,
+    stale_gc_lock: &mut bool,
+    corrupt: &mut BTreeSet<CorruptEntry>,
+) -> Result<(), MtcError> {
+    let journal_dir = canon.join("journal");
+    match fs::symlink_metadata(&journal_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(MtcError::new(
+                    ErrorCode::SymlinkForbidden,
+                    "CAS journal/ must not be a symlink",
+                ));
+            }
+            if !m.file_type().is_dir() {
+                return Err(MtcError::new(
+                    ErrorCode::SpecialFileForbidden,
+                    "CAS journal is not a directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(MtcError::new(
+                ErrorCode::Io,
+                format!("lstat failed on CAS journal/: {e}"),
+            ));
+        }
+    }
+
+    // 1. Inspect gc.lock and gc.lock.reclaim
+    for (lock_name, rel_str) in [
+        ("gc.lock", "journal/gc.lock"),
+        ("gc.lock.reclaim", "journal/gc.lock.reclaim"),
+    ] {
+        match gc::inspect_lock_file(canon, &["journal", lock_name], limits)? {
+            LockFileState::Absent => {}
+            LockFileState::Valid {
+                liveness: LockLiveness::Dead,
+                ..
+            } => {
+                *stale_gc_lock = true;
+            }
+            LockFileState::Valid {
+                record,
+                liveness: LockLiveness::Live,
+                ..
+            } => {
+                return Err(MtcError::new(
+                    ErrorCode::CasLocked,
+                    format!("CAS is locked by active GC process pid {}", record.pid),
+                ));
+            }
+            LockFileState::Valid {
+                record,
+                liveness: LockLiveness::Unknown,
+                ..
+            } => {
+                return Err(MtcError::new(
+                    ErrorCode::CasLocked,
+                    format!(
+                        "CAS GC lock for pid {} has unknown liveness (foreign host/namespace or platform)",
+                        record.pid
+                    ),
+                ));
+            }
+            LockFileState::Corrupt { detail, .. } => {
+                corrupt.insert(CorruptEntry {
+                    object: rel_str.to_owned(),
+                    reason: format!("corrupt lock file: {detail}"),
+                });
+            }
+        }
+    }
+
+    // 2. Inspect gc.journal
+    match open_regular_components_checked(
+        canon,
+        &["journal", "gc.journal"],
+        ErrorCode::InputNotFound,
+    ) {
+        Ok((mut f, fmeta)) => {
+            match read_file_bounded(
+                &mut f,
+                fmeta.len(),
+                limits.max_gc_journal_bytes as u64,
+                ErrorCode::JournalCorrupt,
+                ErrorCode::JournalCorrupt,
+            ) {
+                Ok(bytes) => match decode_gc_journal_strict(&bytes, limits) {
+                    Ok(_) => *pending_gc_journal = true,
+                    Err(e) => {
+                        corrupt.insert(CorruptEntry {
+                            object: "journal/gc.journal".to_owned(),
+                            reason: e.detail,
+                        });
+                    }
+                },
+                Err(e) => {
+                    corrupt.insert(CorruptEntry {
+                        object: "journal/gc.journal".to_owned(),
+                        reason: e.detail,
+                    });
+                }
+            }
+        }
+        Err(e) if e.code == ErrorCode::InputNotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    // 3. Inspect journal/leases/ (skip transient NotFound for concurrent writers)
+    let leases_dir = journal_dir.join("leases");
+    match fs::symlink_metadata(&leases_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(MtcError::new(
+                    ErrorCode::SymlinkForbidden,
+                    "CAS journal/leases/ must not be a symlink",
+                ));
+            }
+            if !m.file_type().is_dir() {
+                return Err(MtcError::new(
+                    ErrorCode::SpecialFileForbidden,
+                    "CAS journal/leases is not a directory",
+                ));
+            }
+            let rd = match fs::read_dir(&leases_dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(MtcError::new(
+                        ErrorCode::Io,
+                        format!("read_dir journal/leases failed: {e}"),
+                    ));
+                }
+            };
+            let mut lease_paths = Vec::new();
+            for entry in rd {
+                let entry = entry.map_err(|e| {
+                    MtcError::new(ErrorCode::Io, format!("read_dir journal/leases: {e}"))
+                })?;
+                lease_paths.push(entry.path());
+            }
+            lease_paths.sort();
+            for p in lease_paths {
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    corrupt.insert(CorruptEntry {
+                        object: "journal/leases".to_owned(),
+                        reason: "non-UTF-8 filename in journal/leases".to_owned(),
+                    });
+                    continue;
+                };
+                match gc::inspect_lock_file(canon, &["journal", "leases", fname], limits)? {
+                    LockFileState::Absent | LockFileState::Valid { .. } => {}
+                    LockFileState::Corrupt { detail, .. } => {
+                        corrupt.insert(CorruptEntry {
+                            object: format!("journal/leases/{fname}"),
+                            reason: format!("corrupt writer lease: {detail}"),
+                        });
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(MtcError::new(
+                ErrorCode::Io,
+                format!("lstat failed on CAS journal/leases/: {e}"),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_pins_dir(
+    cas: &CasStore,
+    canon: &Path,
+    limits: &ResourceLimits,
+    valid_receipt_actions: &BTreeSet<Digest>,
+    valid_actions: &BTreeSet<Digest>,
+    corrupt: &mut BTreeSet<CorruptEntry>,
+) -> Result<(), MtcError> {
+    let pins_dir = canon.join("pins");
+    match fs::symlink_metadata(&pins_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(MtcError::new(
+                    ErrorCode::SymlinkForbidden,
+                    "CAS pins/ must not be a symlink",
+                ));
+            }
+            if !m.file_type().is_dir() {
+                return Err(MtcError::new(
+                    ErrorCode::SpecialFileForbidden,
+                    "CAS pins is not a directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(MtcError::new(
+                ErrorCode::Io,
+                format!("lstat failed on CAS pins/: {e}"),
+            ));
+        }
+    }
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&pins_dir)
+        .map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir pins/ failed: {e}")))?
+    {
+        let entry =
+            entry.map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir pins/: {e}")))?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+
+    if entries.len() > limits.max_pins {
+        return Err(MtcError::new(
+            ErrorCode::ResourceLimit,
+            format!("CAS pin count exceeds MAX_PINS ({})", limits.max_pins),
+        ));
+    }
+
+    let mut folded_seen: BTreeSet<String> = BTreeSet::new();
+    for p in entries {
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| MtcError::new(ErrorCode::Io, format!("lstat pin failed: {e}")))?;
+        if meta.file_type().is_symlink() {
+            return Err(MtcError::new(
+                ErrorCode::SymlinkForbidden,
+                format!("symlink forbidden in CAS pins/: {}", p.display()),
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(MtcError::new(
+                ErrorCode::SpecialFileForbidden,
+                format!("non-regular file forbidden in CAS pins/: {}", p.display()),
+            ));
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            corrupt.insert(CorruptEntry {
+                object: "pins".to_owned(),
+                reason: "non-UTF-8 entry in CAS pins/".to_owned(),
+            });
+            continue;
+        };
+        let rel = format!("pins/{fname}");
+        let Some(stem) = fname.strip_suffix(".pin") else {
+            corrupt.insert(CorruptEntry {
+                object: rel,
+                reason: "unexpected non-.pin file in pins/".to_owned(),
+            });
+            continue;
+        };
+        if !is_valid_pin_name(stem) {
+            corrupt.insert(CorruptEntry {
+                object: rel,
+                reason: format!("invalid pin name {stem:?}"),
+            });
+            continue;
+        }
+        if !folded_seen.insert(stem.to_ascii_lowercase()) {
+            corrupt.insert(CorruptEntry {
+                object: rel,
+                reason: "ASCII case-fold collision in pins/".to_owned(),
+            });
+            continue;
+        }
+        let (mut f, fmeta) =
+            open_regular_components_checked(canon, &["pins", fname], ErrorCode::CasCorrupt)?;
+        let bytes = match read_file_bounded(
+            &mut f,
+            fmeta.len(),
+            limits.max_pin_bytes as u64,
+            ErrorCode::CasCorrupt,
+            ErrorCode::CasCorrupt,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                corrupt.insert(CorruptEntry {
+                    object: rel,
+                    reason: e.detail,
+                });
+                continue;
+            }
+        };
+        let pin = match decode_pin_strict(stem, &bytes, limits) {
+            Ok(rec) => rec,
+            Err(e) => {
+                corrupt.insert(CorruptEntry {
+                    object: rel,
+                    reason: e.detail,
+                });
+                continue;
+            }
+        };
+        for act in &pin.action_digests {
+            let has_receipt = valid_receipt_actions.contains(act)
+                || cas.get_receipt_verified(canon, *act, limits).is_ok();
+            let has_action =
+                valid_actions.contains(act) || cas.get_action_verified(canon, *act, limits).is_ok();
+            if !has_receipt || !has_action {
+                corrupt.insert(CorruptEntry {
+                    object: rel.clone(),
+                    reason: format!(
+                        "pin {stem:?} references missing or corrupt action/receipt {}",
+                        act.to_hex()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_cas_area_if_present_epoch(
+    canon: &Path,
+    root: &Path,
+    epoch_before: u64,
+    limits: &ResourceLimits,
+) -> Result<Option<Vec<PathBuf>>, MtcError> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MtcError::new(
+                    ErrorCode::SymlinkForbidden,
+                    format!("CAS directory {} must not be a symlink", root.display()),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(MtcError::new(
+                    ErrorCode::SpecialFileForbidden,
+                    format!("CAS path {} is not a directory", root.display()),
+                ));
+            }
+            match collect_sorted_files_checked(root) {
+                Ok(v) => Ok(Some(v)),
+                Err(e) if e.code == ErrorCode::Io => {
+                    check_gc_interference(canon, epoch_before, limits)?;
+                    Err(e)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(MtcError::new(
+            ErrorCode::Io,
+            format!("lstat failed on {}: {e}", root.display()),
+        )),
+    }
 }
 
 fn read_and_verify_version(canon: &Path) -> Result<Option<PathBuf>, MtcError> {
@@ -1721,31 +2249,6 @@ fn check_sandboxes_dir_hygiene(canon: &Path) -> Result<(), MtcError> {
         Err(e) => Err(MtcError::new(
             ErrorCode::Io,
             format!("lstat failed on CAS sandboxes/: {e}"),
-        )),
-    }
-}
-
-fn walk_cas_area_if_present(root: &Path) -> Result<Option<Vec<PathBuf>>, MtcError> {
-    match fs::symlink_metadata(root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(MtcError::new(
-                    ErrorCode::SymlinkForbidden,
-                    format!("CAS directory {} must not be a symlink", root.display()),
-                ));
-            }
-            if !meta.file_type().is_dir() {
-                return Err(MtcError::new(
-                    ErrorCode::SpecialFileForbidden,
-                    format!("CAS path {} is not a directory", root.display()),
-                ));
-            }
-            Ok(Some(collect_sorted_files_checked(root)?))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(MtcError::new(
-            ErrorCode::Io,
-            format!("lstat failed on {}: {e}", root.display()),
         )),
     }
 }

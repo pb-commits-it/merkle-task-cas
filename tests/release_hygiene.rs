@@ -573,7 +573,7 @@ fn source_safety_and_mutants_hiding() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
         .collect();
     src_files.sort();
-    assert_eq!(src_files.len(), 15, "expected 15 src/*.rs files");
+    assert_eq!(src_files.len(), 16, "expected 16 src/*.rs files");
 
     let forbid_unsafe_seq = ["#", "!", "[", "forbid", "(", "unsafe_code", ")", "]"];
     let release_mutants_cfg = [
@@ -741,8 +741,8 @@ fn source_safety_and_mutants_hiding() {
     }
 
     assert_eq!(
-        total_hidden_mutants_pub_fns, 18,
-        "expected exactly 18 #[doc(hidden)] mutants pub fns across src/*.rs"
+        total_hidden_mutants_pub_fns, 19,
+        "expected exactly 19 #[doc(hidden)] mutants pub fns across src/*.rs"
     );
 
     // Behavioral check on non-builtin action refusal message
@@ -783,7 +783,7 @@ fn readme_matches_cli_help_and_required_sections() {
         .map(str::trim)
         .filter(|l| l.starts_with("merkle-task-cas "))
         .collect();
-    assert_eq!(usage_lines.len(), 5, "expected 5 subcommand usage lines");
+    assert_eq!(usage_lines.len(), 7, "expected 7 subcommand usage lines");
     for line in usage_lines {
         assert!(
             readme.contains(line),
@@ -818,6 +818,7 @@ fn readme_matches_cli_help_and_required_sections() {
         "src/engine.rs",
         "src/error.rs",
         "src/fingerprint.rs",
+        "src/gc.rs",
         "src/json.rs",
         "src/limits.rs",
         "src/manifest.rs",
@@ -847,6 +848,8 @@ fn readme_matches_cli_help_and_required_sections() {
         "mtc.plan.v1",
         "mtc.run.v1",
         "mtc.explain.v1",
+        "mtc.pin.v1",
+        "mtc.gc.v1",
         "mtc.verify-cas.v1",
         "mtc.audit.v1",
         "mtc.error.v1",

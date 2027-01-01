@@ -5,8 +5,9 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 ## Architecture
 
 - `src/sha256.rs` — Pure-stdlib streaming FIPS 180-4 SHA-256 and `Digest([u8; 32])`.
-- `src/error.rs` — Stable CLI `ExitCode` (0–3), 42 `ERR_*` `ErrorCode` variants with 1:1 exit-code mapping, and structured `MtcError`.
+- `src/error.rs` — Stable CLI `ExitCode` (0–3), 46 `ERR_*` `ErrorCode` variants with 1:1 exit-code mapping, and structured `MtcError`.
 - `src/fingerprint.rs` — Canonical `MTC1:fingerprint\0` action-key fingerprinting, opt-in mid-run external workspace-drift detection (`--verify-inputs`), canonical decoded-action diffing, and read-only `explain_task`.
+- `src/gc.rs` — Named reachability pin-sets (`mtc.pin.v1`), pure-stdlib Dekker shared-writer-lease / exclusive-GC-lock protocol with serialized stale-lock reclaim (`gc.lock.reclaim`) and cross-namespace/host fail-closed `Unknown` liveness, crash-safe WAL journal (`mtc.gc-journal.v1`), and Kahn-layered mark-and-sweep CAS garbage collection.
 - `src/limits.rs` — Compile-time default resource caps (`MAX_*`) and runtime-configurable `ResourceLimits`.
 - `src/json.rs` — Iterative, stack-bounded strict RFC 8259 parser (rejecting UTF-8 BOM, invalid UTF-8, lone UTF-16 surrogates, and decoded duplicate keys in O(n) time) and canonical UTF-8-sorted serializer.
 - `src/path.rs` — Printable-ASCII `RelPath` validator (`0x20..=0x7E`), `.git`/`.hg` reservation, `--cas` exclusion, per-target `O_NOFOLLOW | O_NONBLOCK` safe open with startup `ELOOP` kernel self-test, and private `0o700` `create_dir` RAII sandboxes.
@@ -150,6 +151,8 @@ Every task executes inside a private `0o700` per-task sandbox containing only it
 merkle-task-cas plan           --workspace <dir> --manifest <file> [--cas <dir>] [--json]
 merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--verify-inputs] [--json]
 merkle-task-cas explain        --workspace <dir> --manifest <file> --task <id> [--cas <dir>] [--against-action <64hex>] [--json]
+merkle-task-cas pin            --cas <dir> (--list | --name <pin> (--remove | --action <64hex>... | --workspace <dir> --manifest <file>)) [--json]
+merkle-task-cas gc             --cas <dir> [--dry-run] [--recover-journal] [--break-stale-lock] [--keep-action <64hex>...] [--json]
 merkle-task-cas verify-cas     --cas <dir> [--json]
 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]
 ```
@@ -163,6 +166,9 @@ Additional flags and options:
 - `--cas-only` (`run` only) — Commit task outputs to the CAS without materializing outputs into `--workspace`.
 - `--verify-inputs` (`run` only) — Re-hash declared workspace inputs after task execution and before committing to CAS to detect external mid-run workspace drift (`ERR_INPUT_MODIFIED_DURING_RUN`, exit `1`).
 - `--against-action <64hex>` (`explain` only) — Diff the task's current action preimage field-by-field against a previously stored `.action` digest in `--cas`.
+- `--dry-run` (`gc` only) — Compute mark-and-sweep reclamation strictly read-only without mutating any byte in `--cas`.
+- `--recover-journal` (`gc` only) — Recover an interrupted `<cas>/journal/gc.journal` after re-marking against current pins, `--keep-action`, and any valid receipts absent from the journal; if only a dead `gc.lock` exists with no journal, reclaims the dead lock cleanly without sweeping.
+- `--break-stale-lock` (`gc` only) — Reclaim an `Unknown`-liveness (foreign host/namespace, post-reboot, or macOS) or corrupt lock/lease; safe ONLY when the operator has verified no other process is accessing the CAS store (live locks are NEVER broken).
 - `--json` — Emit canonical single-line JSON on stdout for command results and canonical `mtc.error.v1` JSON on stderr for errors.
 
 ## Exit Codes
@@ -172,9 +178,9 @@ Every `ERR_*` error code maps 1:1 to a stable exit code (`src/error.rs`):
 | Exit Code | Meaning | Representative Error Codes |
 |---|---|---|
 | `0` | Success | — |
-| `1` | Domain, CAS integrity, or hermeticity failure | `ERR_CAS_CORRUPT`, `ERR_UNDECLARED_INPUT`, `ERR_NONDETERMINISTIC_ACTION`, `ERR_INPUT_NOT_FOUND`, `ERR_MISSING_ENV`, `ERR_ACTION_FAILED`, `ERR_MISSING_OUTPUT`, `ERR_UNDECLARED_OUTPUT`, `ERR_INPUT_MODIFIED_DURING_RUN` |
-| `2` | CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap | `ERR_CLI_USAGE`, `ERR_UNKNOWN_TASK`, `ERR_JSON_*`, `ERR_UNKNOWN_ACTION`, `ERR_TASK_CYCLE`, `ERR_RESERVED_PATH`, `ERR_PATH_IN_CAS`, `ERR_PATH_CONFLICT`, `ERR_CAS_VERSION_MISMATCH`, `ERR_SYMLINK_FORBIDDEN`, `ERR_RESOURCE_LIMIT` |
-| `3` | OS I/O or atomic CAS persistence error | `ERR_IO`, `ERR_CAS_WRITE_FAILED` |
+| `1` | Domain, CAS integrity, or hermeticity failure | `ERR_CAS_CORRUPT`, `ERR_UNDECLARED_INPUT`, `ERR_NONDETERMINISTIC_ACTION`, `ERR_INPUT_NOT_FOUND`, `ERR_MISSING_ENV`, `ERR_ACTION_FAILED`, `ERR_MISSING_OUTPUT`, `ERR_UNDECLARED_OUTPUT`, `ERR_INPUT_MODIFIED_DURING_RUN`, `ERR_PIN_NOT_FOUND`, `ERR_JOURNAL_CORRUPT` |
+| `2` | CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap | `ERR_CLI_USAGE`, `ERR_UNKNOWN_TASK`, `ERR_INVALID_PIN_NAME`, `ERR_JSON_*`, `ERR_UNKNOWN_ACTION`, `ERR_TASK_CYCLE`, `ERR_RESERVED_PATH`, `ERR_PATH_IN_CAS`, `ERR_PATH_CONFLICT`, `ERR_CAS_VERSION_MISMATCH`, `ERR_SYMLINK_FORBIDDEN`, `ERR_RESOURCE_LIMIT` |
+| `3` | OS I/O, CAS lock contention, or atomic CAS persistence error | `ERR_IO`, `ERR_CAS_WRITE_FAILED`, `ERR_CAS_LOCKED` |
 
 Canonical JSON schemas:
 
@@ -183,7 +189,9 @@ Canonical JSON schemas:
 | `mtc.plan.v1` | `plan --json` (stdout) | `schema`, `order`, `tasks[]` (`task_id`, `status`, `action_digest`, `cached_output_tree`, `dirty_deps`) |
 | `mtc.run.v1` | `run --json` (stdout) | `schema`, `order`, `summary` (`executed`, `cache_hits`), `tasks[]` (`task_id`, `status`, `action_digest`, `input_tree_digest`, `output_tree_digest`, `receipt_sha256`) |
 | `mtc.explain.v1` | `explain --json` (stdout) | `schema`, `task_id`, `cache_status`, `cached_output_tree`, `dirty_deps`, `action_digest`, `fingerprint_digest`, `argv_digest`, `env_digest`, `input_tree_digest`, `action_preimage_bytes`, `inputs[]`, `dep_output_digests`, `against_action`, `changes[]` |
-| `mtc.verify-cas.v1` | `verify-cas --json` (stdout) | `schema`, `status`, `blobs`, `trees`, `actions`, `receipts`, `total_bytes`, `tmp_leftovers`, `corrupt[]` (`object`, `reason`) |
+| `mtc.pin.v1` | `pin --json` (stdout) and `<cas>/pins/<name>.pin` | `schema`, `name`, `action_digests[]`, `pin_sha256` (or `pins[]` / `removed`) |
+| `mtc.gc.v1` | `gc --json` (stdout) | `schema`, `status`, `dry_run`, `recovered_journal`, `recovered_torn_journal`, `reclaimed_stale_lock`, `pinned_roots`, `reachable_objects`, `reclaimed_*`, `remaining_*` |
+| `mtc.verify-cas.v1` | `verify-cas --json` (stdout) | `schema`, `status`, `blobs`, `trees`, `actions`, `receipts`, `total_bytes`, `tmp_leftovers`, `pending_gc_journal`, `stale_gc_lock`, `corrupt[]` (`object`, `reason`) |
 | `mtc.audit.v1` | `audit-hermetic --json` (stdout) | `schema`, `status`, `error_code`, `order`, `tasks[]` (`task_id`, `verdict`, `error_code`, `pass1_code`, `detail`) |
 | `mtc.error.v1` | Any failing `--json` command (stderr) | `schema`, `code`, `exit_code`, `detail` (plus optional `cycle`, `object`, `pass1_code`) |
 | `mtc.receipt.v1` | On-disk `<cas>/actions/sha256/<h[0..2]>/<h[2..4]>/<64hex>.receipt` | `schema`, `action_digest`, `output_tree_digest`, `exit_code`, `output_file_count`, `output_total_bytes`, `receipt_sha256` |
@@ -207,9 +215,21 @@ Default `--cas` is `<workspace>/.mtc-cas`:
 │   ├── <64hex>.blob                                # Raw blob payload
 │   ├── <64hex>.tree                                # Canonical MTC1:tree\0 preimage
 │   └── <64hex>.action                              # Canonical MTC1:action\0 preimage
-└── actions/sha256/<h[0..2]>/<h[2..4]>/
-    └── <action_digest_64hex>.receipt               # Canonical mtc.receipt.v1 JSON + '\n'
+├── actions/sha256/<h[0..2]>/<h[2..4]>/
+│   └── <action_digest_64hex>.receipt               # Canonical mtc.receipt.v1 JSON + '\n'
+├── pins/<name>.pin                                 # Canonical mtc.pin.v1 reachability pin-sets
+└── journal/                                        # Single-host local-FS GC locks, leases, epoch & WAL
+    ├── gc.lock                                     # Exclusive mtc.lock.v1 GC lock
+    ├── gc.lock.reclaim                             # Serialized O_EXCL stale-lock reclaim breaker
+    ├── gc.journal                                  # Crash-safe mtc.gc-journal.v1 sweep WAL
+    ├── gc.epoch                                    # Monotonic GC epoch counter for read-only scans
+    └── leases/w-<pid>-<seq>.lease                  # Shared writer mtc.lock.v1 leases
 ```
+
+GC concurrency and compatibility boundaries:
+
+- **Single-host, local filesystem:** Automatic dead-lock detection (`LockLiveness::Dead`) requires a single host, local filesystem, and shared PID namespace on Linux. Locks or leases from a different host (`machine_id`), boot (`boot_id`), PID namespace (`pid_ns_ino`), or on macOS are classified fail-closed as `Unknown` (never automatically reclaimed; `--break-stale-lock` is safe ONLY when the operator has verified no other process is accessing the CAS store).
+- **Direct library callers & v0.1.0 interoperability:** Library callers invoking `CasStore::put_*` directly must hold a `CasWriterLease`. Unmodified `v0.1.0` binaries do not know about pins, leases, locks, or journals and must not write concurrently with `v0.2.0` `gc` or while `journal/gc.lock` or `journal/gc.journal` exists.
 
 Default resource caps (`src/limits.rs`):
 
@@ -229,6 +249,8 @@ Default resource caps (`src/limits.rs`):
 | `MAX_CAS_OBJECTS` / `MAX_CAS_TOTAL_BYTES` | `65_536` / `512 MiB` |
 | `MAX_WORKSPACE_SCAN_FILES` / `MAX_WORKSPACE_SCAN_BYTES` / `MAX_AUDIT_TOTAL_BYTES` | `4_096` / `64 MiB` / `256 MiB` |
 | `MAX_VERSION_FILE_BYTES` | `64` B |
+| `MAX_PINS` / `MAX_PIN_ACTIONS` / `MAX_PIN_BYTES` | `1_024` / `8_192` / `1 MiB` |
+| `MAX_GC_JOURNAL_BYTES` / `MAX_LOCK_FILE_BYTES` | `16 MiB` / `1 KiB` |
 
 ## Verification
 

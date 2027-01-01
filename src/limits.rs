@@ -31,6 +31,11 @@ pub const MAX_WORKSPACE_SCAN_FILES: usize = 4_096;
 pub const MAX_WORKSPACE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_AUDIT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_VERSION_FILE_BYTES: usize = 64;
+pub const MAX_PINS: usize = 1_024;
+pub const MAX_PIN_ACTIONS: usize = 8_192;
+pub const MAX_PIN_BYTES: usize = 1_048_576;
+pub const MAX_GC_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_LOCK_FILE_BYTES: usize = 1_024;
 
 /// Runtime-configurable resource caps defaulting to the hard compile-time limits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +69,11 @@ pub struct ResourceLimits {
     pub max_workspace_scan_files: usize,
     pub max_workspace_scan_bytes: u64,
     pub max_audit_total_bytes: u64,
+    pub max_pins: usize,
+    pub max_pin_actions: usize,
+    pub max_pin_bytes: usize,
+    pub max_gc_journal_bytes: usize,
+    pub max_lock_file_bytes: usize,
 }
 
 impl Default for ResourceLimits {
@@ -98,6 +108,11 @@ impl Default for ResourceLimits {
             max_workspace_scan_files: MAX_WORKSPACE_SCAN_FILES,
             max_workspace_scan_bytes: MAX_WORKSPACE_SCAN_BYTES,
             max_audit_total_bytes: MAX_AUDIT_TOTAL_BYTES,
+            max_pins: MAX_PINS,
+            max_pin_actions: MAX_PIN_ACTIONS,
+            max_pin_bytes: MAX_PIN_BYTES,
+            max_gc_journal_bytes: MAX_GC_JOURNAL_BYTES,
+            max_lock_file_bytes: MAX_LOCK_FILE_BYTES,
         }
     }
 }

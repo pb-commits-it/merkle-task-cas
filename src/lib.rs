@@ -10,6 +10,7 @@ pub mod dag;
 pub mod engine;
 pub mod error;
 pub mod fingerprint;
+pub mod gc;
 pub mod json;
 pub mod limits;
 pub mod manifest;
@@ -29,6 +30,11 @@ pub use crate::fingerprint::{
     ActionKeyBreakdown, ActionKeyChange, ExplainCacheStatus, ExplainReport, InputFileFingerprint,
     compute_fingerprint_digest, diff_decoded_action, explain_task, fingerprint_workspace_inputs,
     verify_workspace_inputs_unchanged,
+};
+pub use crate::gc::{
+    CasGcLock, CasWriterLease, GcEvent, GcOptions, GcReport, LockHolder, LockLiveness, LockRecord,
+    PinRecord, classify_lock_liveness, gc_cas, gc_cas_with_observer, is_valid_pin_name, pin_list,
+    pin_manifest_receipts, pin_remove, pin_set_actions,
 };
 pub use crate::limits::ResourceLimits;
 pub use crate::manifest::{

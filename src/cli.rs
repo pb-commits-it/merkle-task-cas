@@ -12,6 +12,10 @@ use crate::engine::{
 };
 use crate::error::{ErrorCode, ExitCode, MtcError};
 use crate::fingerprint::{ActionKeyChange, ExplainCacheStatus, ExplainReport, explain_task};
+use crate::gc::{
+    GcOptions, GcReport, PinRecord, gc_cas, pin_list, pin_manifest_receipts, pin_remove,
+    pin_set_actions,
+};
 use crate::json::{self, JsonNumber, JsonValue};
 use crate::limits::ResourceLimits;
 use crate::manifest::{DEFAULT_CAS_REL, parse_manifest_with_cas};
@@ -49,6 +53,19 @@ enum Command {
         against_action: Option<Digest>,
         json: bool,
     },
+    Pin {
+        cas: PathBuf,
+        mode: PinCliMode,
+        json: bool,
+    },
+    Gc {
+        cas: PathBuf,
+        dry_run: bool,
+        recover_journal: bool,
+        break_stale_lock: bool,
+        keep_actions: Vec<Digest>,
+        json: bool,
+    },
     VerifyCas {
         cas: PathBuf,
         json: bool,
@@ -58,6 +75,23 @@ enum Command {
         manifest: PathBuf,
         cas: Option<PathBuf>,
         json: bool,
+    },
+}
+
+#[derive(Debug)]
+enum PinCliMode {
+    List,
+    Remove {
+        name: String,
+    },
+    SetActions {
+        name: String,
+        actions: Vec<Digest>,
+    },
+    SetManifest {
+        name: String,
+        workspace: PathBuf,
+        manifest: PathBuf,
     },
 }
 
@@ -184,6 +218,101 @@ pub fn run_os_args<W1: Write, W2: Write>(
                 e.exit_code().as_u8()
             }
         },
+        Command::Pin { cas, mode, json } => {
+            if let Err(e) = verify_open_flags_self_test() {
+                emit_error(&e, json, stderr);
+                return e.exit_code().as_u8();
+            }
+            let store = CasStore::new(cas.clone());
+            let res: Result<String, MtcError> = match mode {
+                PinCliMode::List => pin_list(&store, &limits).map(|pins| {
+                    if json {
+                        format_pin_list_json(&pins)
+                    } else {
+                        format_pin_list_human(&pins)
+                    }
+                }),
+                PinCliMode::Remove { name } => pin_remove(&store, &name, &limits).map(|()| {
+                    if json {
+                        format_pin_removed_json(&name)
+                    } else {
+                        format!("removed pin {name}\n")
+                    }
+                }),
+                PinCliMode::SetActions { name, actions } => {
+                    pin_set_actions(&store, &name, &actions, &limits).map(|rec| {
+                        if json {
+                            format_pin_record_json(&rec)
+                        } else {
+                            format_pin_record_human(&rec)
+                        }
+                    })
+                }
+                PinCliMode::SetManifest {
+                    name,
+                    workspace,
+                    manifest,
+                } => exec_pin_manifest(&store, &workspace, &manifest, &name, &limits).map(|rec| {
+                    if json {
+                        format_pin_record_json(&rec)
+                    } else {
+                        format_pin_record_human(&rec)
+                    }
+                }),
+            };
+            match res {
+                Ok(output) => {
+                    if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
+                        emit_error(&e, json, stderr);
+                        return e.exit_code().as_u8();
+                    }
+                    ExitCode::Success.as_u8()
+                }
+                Err(e) => {
+                    emit_error(&e, json, stderr);
+                    e.exit_code().as_u8()
+                }
+            }
+        }
+        Command::Gc {
+            cas,
+            dry_run,
+            recover_journal,
+            break_stale_lock,
+            keep_actions,
+            json,
+        } => {
+            if let Err(e) = verify_open_flags_self_test() {
+                emit_error(&e, json, stderr);
+                return e.exit_code().as_u8();
+            }
+            let store = CasStore::new(cas);
+            let opts = GcOptions {
+                dry_run,
+                recover_journal,
+                break_stale_lock,
+                extra_keep_actions: keep_actions,
+                limits: limits.clone(),
+            };
+            match gc_cas(&store, opts) {
+                Ok(report) => {
+                    let output = if json {
+                        format_gc_json(&report)
+                    } else {
+                        format_gc_human(&report)
+                    };
+                    if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
+                        emit_error(&e, json, stderr);
+                        return e.exit_code().as_u8();
+                    }
+                    ExitCode::Success.as_u8()
+                }
+                Err(e) => {
+                    emit_error(&e, json, stderr);
+                    e.exit_code().as_u8()
+                }
+            }
+        }
         Command::VerifyCas { cas, json } => {
             if let Err(e) = verify_open_flags_self_test() {
                 emit_error(&e, json, stderr);
@@ -279,7 +408,7 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
     if args.len() < 2 {
         return Err(MtcError::new(
             ErrorCode::CliUsage,
-            "missing subcommand; expected plan | run | explain | verify-cas | audit-hermetic",
+            "missing subcommand; expected plan | run | explain | pin | gc | verify-cas | audit-hermetic",
         ));
     }
 
@@ -494,6 +623,185 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
                 })?,
                 cas,
                 against_action,
+                json,
+            })
+        }
+
+        "pin" => {
+            let mut cas: Option<PathBuf> = None;
+            let mut list = false;
+            let mut name: Option<String> = None;
+            let mut remove = false;
+            let mut actions: Vec<Digest> = Vec::new();
+            let mut workspace: Option<PathBuf> = None;
+            let mut manifest: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--cas" => {
+                        set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--list" => {
+                        list = true;
+                        i += 1;
+                    }
+                    "--name" => {
+                        let val = take_str_val(rest, &mut i, "--name")?;
+                        set_once_str(&mut name, val, "--name")?;
+                    }
+                    "--remove" => {
+                        remove = true;
+                        i += 1;
+                    }
+                    "--action" => {
+                        let hex = take_str_val(rest, &mut i, "--action")?;
+                        let d = Digest::from_hex_lower(&hex).ok_or_else(|| {
+                            MtcError::new(
+                                ErrorCode::CliUsage,
+                                format!("pin: invalid --action digest {hex:?}"),
+                            )
+                        })?;
+                        actions.push(d);
+                    }
+                    "--workspace" => {
+                        set_once(
+                            &mut workspace,
+                            take_flag_val(rest, &mut i, "--workspace")?,
+                            "--workspace",
+                        )?;
+                    }
+                    "--manifest" => {
+                        set_once(
+                            &mut manifest,
+                            take_flag_val(rest, &mut i, "--manifest")?,
+                            "--manifest",
+                        )?;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(MtcError::new(
+                            ErrorCode::CliUsage,
+                            format!("pin: unexpected argument {other:?}"),
+                        ));
+                    }
+                }
+            }
+            let cas_dir =
+                cas.ok_or_else(|| MtcError::new(ErrorCode::CliUsage, "pin: missing --cas <dir>"))?;
+            let mode = if list {
+                if name.is_some()
+                    || remove
+                    || !actions.is_empty()
+                    || workspace.is_some()
+                    || manifest.is_some()
+                {
+                    return Err(MtcError::new(
+                        ErrorCode::CliUsage,
+                        "pin: --list cannot be combined with --name, --remove, --action, --workspace, or --manifest",
+                    ));
+                }
+                PinCliMode::List
+            } else {
+                let pin_name = name.ok_or_else(|| {
+                    MtcError::new(
+                        ErrorCode::CliUsage,
+                        "pin: expected either --list or --name <pin>",
+                    )
+                })?;
+                let has_actions = !actions.is_empty();
+                let has_manifest = workspace.is_some() || manifest.is_some();
+                let selected =
+                    usize::from(remove) + usize::from(has_actions) + usize::from(has_manifest);
+                if selected != 1 {
+                    return Err(MtcError::new(
+                        ErrorCode::CliUsage,
+                        "pin: with --name <pin>, specify exactly one of --remove, --action <64hex>..., or --workspace <dir> --manifest <file>",
+                    ));
+                }
+                if remove {
+                    PinCliMode::Remove { name: pin_name }
+                } else if has_actions {
+                    PinCliMode::SetActions {
+                        name: pin_name,
+                        actions,
+                    }
+                } else {
+                    PinCliMode::SetManifest {
+                        name: pin_name,
+                        workspace: workspace.ok_or_else(|| {
+                            MtcError::new(ErrorCode::CliUsage, "pin: missing --workspace <dir>")
+                        })?,
+                        manifest: manifest.ok_or_else(|| {
+                            MtcError::new(ErrorCode::CliUsage, "pin: missing --manifest <file>")
+                        })?,
+                    }
+                }
+            };
+            Ok(Command::Pin {
+                cas: cas_dir,
+                mode,
+                json,
+            })
+        }
+
+        "gc" => {
+            let mut cas: Option<PathBuf> = None;
+            let mut dry_run = false;
+            let mut recover_journal = false;
+            let mut break_stale_lock = false;
+            let mut keep_actions: Vec<Digest> = Vec::new();
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--cas" => {
+                        set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--recover-journal" => {
+                        recover_journal = true;
+                        i += 1;
+                    }
+                    "--break-stale-lock" => {
+                        break_stale_lock = true;
+                        i += 1;
+                    }
+                    "--keep-action" => {
+                        let hex = take_str_val(rest, &mut i, "--keep-action")?;
+                        let d = Digest::from_hex_lower(&hex).ok_or_else(|| {
+                            MtcError::new(
+                                ErrorCode::CliUsage,
+                                format!("gc: invalid --keep-action digest {hex:?}"),
+                            )
+                        })?;
+                        keep_actions.push(d);
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(MtcError::new(
+                            ErrorCode::CliUsage,
+                            format!("gc: unexpected argument {other:?}"),
+                        ));
+                    }
+                }
+            }
+            Ok(Command::Gc {
+                cas: cas
+                    .ok_or_else(|| MtcError::new(ErrorCode::CliUsage, "gc: missing --cas <dir>"))?,
+                dry_run,
+                recover_journal,
+                break_stale_lock,
+                keep_actions,
                 json,
             })
         }
@@ -753,6 +1061,20 @@ fn exec_explain(
         against_action,
         limits,
     )
+}
+
+fn exec_pin_manifest(
+    store: &CasStore,
+    workspace: &Path,
+    manifest_path: &Path,
+    name: &str,
+    limits: &ResourceLimits,
+) -> Result<PinRecord, MtcError> {
+    let ws_canon = canonicalize_dir(workspace)?;
+    let cas_rel = resolve_cas_rel_within_workspace(&ws_canon, store.root())?;
+    let raw = read_manifest_file(manifest_path, limits)?;
+    let manifest = parse_manifest_with_cas(&raw, cas_rel.as_deref(), limits)?;
+    pin_manifest_receipts(store, &ws_canon, &manifest, name, limits)
 }
 
 fn exec_audit(
@@ -1027,12 +1349,20 @@ fn format_verify_cas_json(report: &CasVerifyReport) -> String {
     );
     root.insert("corrupt".to_owned(), JsonValue::Array(corrupt_arr));
     root.insert(
+        "pending_gc_journal".to_owned(),
+        JsonValue::Bool(report.pending_gc_journal),
+    );
+    root.insert(
         "receipts".to_owned(),
         JsonValue::Number(JsonNumber::U64(report.receipts as u64)),
     );
     root.insert(
         "schema".to_owned(),
         JsonValue::String("mtc.verify-cas.v1".to_owned()),
+    );
+    root.insert(
+        "stale_gc_lock".to_owned(),
+        JsonValue::Bool(report.stale_gc_lock),
     );
     root.insert(
         "status".to_owned(),
@@ -1059,13 +1389,15 @@ fn format_verify_cas_human(report: &CasVerifyReport) -> String {
     let status = if report.is_ok() { "ok" } else { "corrupt" };
     let _ = writeln!(
         out,
-        "status={status} blobs={} trees={} actions={} receipts={} total_bytes={} tmp_leftovers={} corrupt={}",
+        "status={status} blobs={} trees={} actions={} receipts={} total_bytes={} tmp_leftovers={} pending_gc_journal={} stale_gc_lock={} corrupt={}",
         report.blobs,
         report.trees,
         report.actions,
         report.receipts,
         report.total_bytes,
         report.tmp_leftovers,
+        report.pending_gc_journal,
+        report.stale_gc_lock,
         report.corrupt.len()
     );
     for c in &report.corrupt {
@@ -1391,11 +1723,184 @@ fn format_explain_human(report: &ExplainReport) -> String {
     out
 }
 
+fn pin_record_json_obj(rec: &PinRecord) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "action_digests".to_owned(),
+        JsonValue::Array(
+            rec.action_digests
+                .iter()
+                .map(|d| JsonValue::String(d.to_hex()))
+                .collect(),
+        ),
+    );
+    m.insert("name".to_owned(), JsonValue::String(rec.name.clone()));
+    m.insert(
+        "pin_sha256".to_owned(),
+        JsonValue::String(rec.pin_sha256.to_hex()),
+    );
+    JsonValue::Object(m)
+}
+
+fn format_pin_list_json(pins: &[PinRecord]) -> String {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "pins".to_owned(),
+        JsonValue::Array(pins.iter().map(pin_record_json_obj).collect()),
+    );
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.pin.v1".to_owned()),
+    );
+    root.insert("status".to_owned(), JsonValue::String("ok".to_owned()));
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_pin_list_human(pins: &[PinRecord]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for p in pins {
+        let _ = writeln!(
+            out,
+            "{} actions={} pin_sha256={}",
+            p.name,
+            p.action_digests.len(),
+            p.pin_sha256.to_hex()
+        );
+    }
+    out
+}
+
+fn format_pin_record_json(rec: &PinRecord) -> String {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "action_digests".to_owned(),
+        JsonValue::Array(
+            rec.action_digests
+                .iter()
+                .map(|d| JsonValue::String(d.to_hex()))
+                .collect(),
+        ),
+    );
+    root.insert("name".to_owned(), JsonValue::String(rec.name.clone()));
+    root.insert(
+        "pin_sha256".to_owned(),
+        JsonValue::String(rec.pin_sha256.to_hex()),
+    );
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.pin.v1".to_owned()),
+    );
+    root.insert("status".to_owned(), JsonValue::String("ok".to_owned()));
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_pin_record_human(rec: &PinRecord) -> String {
+    format!(
+        "pin {} actions={} pin_sha256={}\n",
+        rec.name,
+        rec.action_digests.len(),
+        rec.pin_sha256.to_hex()
+    )
+}
+
+fn format_pin_removed_json(name: &str) -> String {
+    let mut root = BTreeMap::new();
+    root.insert("name".to_owned(), JsonValue::String(name.to_owned()));
+    root.insert("removed".to_owned(), JsonValue::Bool(true));
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.pin.v1".to_owned()),
+    );
+    root.insert("status".to_owned(), JsonValue::String("ok".to_owned()));
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_gc_json(report: &GcReport) -> String {
+    let mut root = BTreeMap::new();
+    root.insert("dry_run".to_owned(), JsonValue::Bool(report.dry_run));
+    root.insert(
+        "pinned_roots".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.pinned_roots as u64)),
+    );
+    root.insert(
+        "reachable_objects".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.reachable_objects as u64)),
+    );
+    root.insert(
+        "reclaimed_actions".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.reclaimed_actions as u64)),
+    );
+    root.insert(
+        "reclaimed_blobs".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.reclaimed_blobs as u64)),
+    );
+    root.insert(
+        "reclaimed_bytes".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.reclaimed_bytes)),
+    );
+    root.insert(
+        "reclaimed_receipts".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.reclaimed_receipts as u64)),
+    );
+    root.insert(
+        "reclaimed_stale_lock".to_owned(),
+        JsonValue::Bool(report.reclaimed_stale_lock),
+    );
+    root.insert(
+        "reclaimed_trees".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.reclaimed_trees as u64)),
+    );
+    root.insert(
+        "recovered_journal".to_owned(),
+        JsonValue::Bool(report.recovered_journal),
+    );
+    root.insert(
+        "recovered_torn_journal".to_owned(),
+        JsonValue::Bool(report.recovered_torn_journal),
+    );
+    root.insert(
+        "remaining_bytes".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.remaining_bytes)),
+    );
+    root.insert(
+        "remaining_objects".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.remaining_objects as u64)),
+    );
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.gc.v1".to_owned()),
+    );
+    root.insert("status".to_owned(), JsonValue::String("ok".to_owned()));
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_gc_human(report: &GcReport) -> String {
+    format!(
+        "dry_run={} recovered_journal={} recovered_torn_journal={} reclaimed_stale_lock={} pinned_roots={} reachable_objects={} reclaimed_receipts={} reclaimed_actions={} reclaimed_trees={} reclaimed_blobs={} reclaimed_bytes={} remaining_objects={} remaining_bytes={}\n",
+        report.dry_run,
+        report.recovered_journal,
+        report.recovered_torn_journal,
+        report.reclaimed_stale_lock,
+        report.pinned_roots,
+        report.reachable_objects,
+        report.reclaimed_receipts,
+        report.reclaimed_actions,
+        report.reclaimed_trees,
+        report.reclaimed_blobs,
+        report.reclaimed_bytes,
+        report.remaining_objects,
+        report.remaining_bytes,
+    )
+}
+
 fn usage_text() -> &'static str {
     "Usage:\n\
      \x20 merkle-task-cas plan           --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n\
      \x20 merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--verify-inputs] [--json]\n\
      \x20 merkle-task-cas explain        --workspace <dir> --manifest <file> --task <id> [--cas <dir>] [--against-action <64hex>] [--json]\n\
+     \x20 merkle-task-cas pin            --cas <dir> (--list | --name <pin> (--remove | --action <64hex>... | --workspace <dir> --manifest <file>)) [--json]\n\
+     \x20 merkle-task-cas gc             --cas <dir> [--dry-run] [--recover-journal] [--break-stale-lock] [--keep-action <64hex>...] [--json]\n\
      \x20 merkle-task-cas verify-cas     --cas <dir> [--json]\n\
      \x20 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n"
 }

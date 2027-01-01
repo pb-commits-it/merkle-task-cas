@@ -29,10 +29,13 @@ pub enum ErrorCode {
     MissingOutput,
     UndeclaredOutput,
     InputModifiedDuringRun,
+    PinNotFound,
+    JournalCorrupt,
 
     // Exit 2: CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap
     CliUsage,
     UnknownTask,
+    InvalidPinName,
     JsonSyntax,
     JsonDuplicateKey,
     JsonDepthLimit,
@@ -66,6 +69,7 @@ pub enum ErrorCode {
     // Exit 3: OS I/O or atomic CAS persistence error
     Io,
     CasWriteFailed,
+    CasLocked,
 }
 
 impl ErrorCode {
@@ -80,9 +84,12 @@ impl ErrorCode {
             Self::MissingOutput => "ERR_MISSING_OUTPUT",
             Self::UndeclaredOutput => "ERR_UNDECLARED_OUTPUT",
             Self::InputModifiedDuringRun => "ERR_INPUT_MODIFIED_DURING_RUN",
+            Self::PinNotFound => "ERR_PIN_NOT_FOUND",
+            Self::JournalCorrupt => "ERR_JOURNAL_CORRUPT",
 
             Self::CliUsage => "ERR_CLI_USAGE",
             Self::UnknownTask => "ERR_UNKNOWN_TASK",
+            Self::InvalidPinName => "ERR_INVALID_PIN_NAME",
             Self::JsonSyntax => "ERR_JSON_SYNTAX",
             Self::JsonDuplicateKey => "ERR_JSON_DUPLICATE_KEY",
             Self::JsonDepthLimit => "ERR_JSON_DEPTH_LIMIT",
@@ -115,6 +122,7 @@ impl ErrorCode {
 
             Self::Io => "ERR_IO",
             Self::CasWriteFailed => "ERR_CAS_WRITE_FAILED",
+            Self::CasLocked => "ERR_CAS_LOCKED",
         }
     }
 
@@ -128,10 +136,13 @@ impl ErrorCode {
             | Self::ActionFailed
             | Self::MissingOutput
             | Self::UndeclaredOutput
-            | Self::InputModifiedDuringRun => ExitCode::DomainFailure,
+            | Self::InputModifiedDuringRun
+            | Self::PinNotFound
+            | Self::JournalCorrupt => ExitCode::DomainFailure,
 
             Self::CliUsage
             | Self::UnknownTask
+            | Self::InvalidPinName
             | Self::JsonSyntax
             | Self::JsonDuplicateKey
             | Self::JsonDepthLimit
@@ -162,7 +173,7 @@ impl ErrorCode {
             | Self::SpecialFileForbidden
             | Self::ResourceLimit => ExitCode::ValidationOrSecurity,
 
-            Self::Io | Self::CasWriteFailed => ExitCode::IoFailure,
+            Self::Io | Self::CasWriteFailed | Self::CasLocked => ExitCode::IoFailure,
         }
     }
 
@@ -177,9 +188,12 @@ impl ErrorCode {
             "ERR_MISSING_OUTPUT" => Some(Self::MissingOutput),
             "ERR_UNDECLARED_OUTPUT" => Some(Self::UndeclaredOutput),
             "ERR_INPUT_MODIFIED_DURING_RUN" => Some(Self::InputModifiedDuringRun),
+            "ERR_PIN_NOT_FOUND" => Some(Self::PinNotFound),
+            "ERR_JOURNAL_CORRUPT" => Some(Self::JournalCorrupt),
 
             "ERR_CLI_USAGE" => Some(Self::CliUsage),
             "ERR_UNKNOWN_TASK" => Some(Self::UnknownTask),
+            "ERR_INVALID_PIN_NAME" => Some(Self::InvalidPinName),
             "ERR_JSON_SYNTAX" => Some(Self::JsonSyntax),
             "ERR_JSON_DUPLICATE_KEY" => Some(Self::JsonDuplicateKey),
             "ERR_JSON_DEPTH_LIMIT" => Some(Self::JsonDepthLimit),
@@ -212,6 +226,7 @@ impl ErrorCode {
 
             "ERR_IO" => Some(Self::Io),
             "ERR_CAS_WRITE_FAILED" => Some(Self::CasWriteFailed),
+            "ERR_CAS_LOCKED" => Some(Self::CasLocked),
             _ => None,
         }
     }

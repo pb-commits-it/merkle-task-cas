@@ -13,6 +13,7 @@ use crate::cas::{CasState, CasStore};
 use crate::dag;
 use crate::error::{ErrorCode, MtcError};
 use crate::fingerprint::{InputFileFingerprint, verify_workspace_inputs_unchanged};
+use crate::gc::CasWriterLease;
 use crate::limits::ResourceLimits;
 use crate::manifest::{DEFAULT_CAS_REL, Manifest, TaskSpec, validate_manifest_cas_exclusion};
 use crate::merkle::{
@@ -530,7 +531,9 @@ fn run_dag_inner<F: FnMut(&str)>(
         validate_manifest_cas_exclusion(manifest, &cas_rel)?;
     }
 
-    let cas_canon = cas.ensure_initialized(&opts.limits)?;
+    let lease = CasWriterLease::acquire(cas, &opts.limits)?;
+    let cas_canon = lease.canon_root().to_path_buf();
+    let writer = cas.writer(&lease);
     let sandbox_parent = cas.sandbox_dir(&opts.limits)?;
 
     let order = dag::topo_sort_lex(manifest)?;
@@ -744,8 +747,7 @@ fn run_dag_inner<F: FnMut(&str)>(
         let mut out_listing: BTreeMap<RelPath, (ModeTag, Digest)> = BTreeMap::new();
         let mut total_out_bytes: u64 = 0;
         for (rel, prod) in &produced {
-            cas.put_blob_from_file(
-                &cas_canon,
+            writer.put_blob_from_file(
                 prod.blob_digest,
                 &prod.sandbox_path,
                 prod.byte_len,
@@ -758,10 +760,10 @@ fn run_dag_inner<F: FnMut(&str)>(
         let built = build_tree_hierarchy(&out_listing, &opts.limits)?;
         let output_tree_digest = built.root_digest;
         for (td, tbytes) in &built.objects {
-            cas.put_tree(&cas_canon, *td, tbytes, &opts.limits)?;
+            writer.put_tree(*td, tbytes, &opts.limits)?;
         }
 
-        cas.put_action(&cas_canon, action_digest, &preimage, &opts.limits)?;
+        writer.put_action(action_digest, &preimage, &opts.limits)?;
 
         let receipt_sha256 = compute_receipt_sha256(
             action_digest,
@@ -778,7 +780,7 @@ fn run_dag_inner<F: FnMut(&str)>(
             output_total_bytes: total_out_bytes,
             receipt_sha256,
         };
-        cas.put_receipt(&cas_canon, &receipt, &opts.limits)?;
+        writer.put_receipt(&receipt, &opts.limits)?;
         drop(sandbox);
 
         if !opts.cas_only {

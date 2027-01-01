@@ -5,11 +5,12 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 ## Architecture
 
 - `src/sha256.rs` — Pure-stdlib streaming FIPS 180-4 SHA-256 and `Digest([u8; 32])`.
-- `src/error.rs` — Stable CLI `ExitCode` (0–3), 40 `ERR_*` `ErrorCode` variants with 1:1 exit-code mapping, and structured `MtcError`.
+- `src/error.rs` — Stable CLI `ExitCode` (0–3), 42 `ERR_*` `ErrorCode` variants with 1:1 exit-code mapping, and structured `MtcError`.
+- `src/fingerprint.rs` — Canonical `MTC1:fingerprint\0` action-key fingerprinting, opt-in mid-run external workspace-drift detection (`--verify-inputs`), canonical decoded-action diffing, and read-only `explain_task`.
 - `src/limits.rs` — Compile-time default resource caps (`MAX_*`) and runtime-configurable `ResourceLimits`.
 - `src/json.rs` — Iterative, stack-bounded strict RFC 8259 parser (rejecting UTF-8 BOM, invalid UTF-8, lone UTF-16 surrogates, and decoded duplicate keys in O(n) time) and canonical UTF-8-sorted serializer.
 - `src/path.rs` — Printable-ASCII `RelPath` validator (`0x20..=0x7E`), `.git`/`.hg` reservation, `--cas` exclusion, per-target `O_NOFOLLOW | O_NONBLOCK` safe open with startup `ELOOP` kernel self-test, and private `0o700` `create_dir` RAII sandboxes.
-- `src/merkle.rs` — Prefix-free binary wire codecs for `MTC1:blob\0`, `MTC1:tree\0`, `MTC1:action\0`, and `MTC1:receipt\0` with strict canonical decoding and `2 MiB` `MAX_ACTION_BYTES` write/read consistency.
+- `src/merkle.rs` — Prefix-free binary wire codecs for `MTC1:blob\0`, `MTC1:tree\0`, `MTC1:action\0`, `MTC1:receipt\0`, `MTC1:fingerprint\0`, `MTC1:argv\0`, and `MTC1:env\0` with strict canonical decoding and `2 MiB` `MAX_ACTION_BYTES` write/read consistency.
 - `src/manifest.rs` — Ordered 10-rule `mtc.manifest.v1` static validator with ASCII case-fold disjointness (including directory-prefix case-folding) and static `--out` binding.
 - `src/dag.rs` — Deterministic Kahn lexicographical min-heap scheduler and iterative ascending `(node, next_neighbor_idx)` canonical cycle witness extractor.
 - `src/cas.rs` — Local CAS with crash-safe concurrent `VERSION` (`MTC1\n`) initialization, dedicated `sandboxes/` directory, children-before-parents atomic `O_EXCL` + `sync_all` + `hard_link` commits, O(1) running budget counters, mandatory verify-on-read with bounded DAG-tree walk, and concurrent-safe `verify-cas`.
@@ -147,7 +148,8 @@ Every task executes inside a private `0o700` per-task sandbox containing only it
 
 ```text
 merkle-task-cas plan           --workspace <dir> --manifest <file> [--cas <dir>] [--json]
-merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--json]
+merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--verify-inputs] [--json]
+merkle-task-cas explain        --workspace <dir> --manifest <file> --task <id> [--cas <dir>] [--against-action <64hex>] [--json]
 merkle-task-cas verify-cas     --cas <dir> [--json]
 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]
 ```
@@ -159,6 +161,8 @@ Additional flags and options:
 - `--cas <dir>` — Override the default CAS directory (`<workspace>/.mtc-cas`). When `--cas` lies outside `--workspace`, `<workspace>/.mtc-cas` is not excluded.
 - `--no-cache` (`run` only) — Force re-execution of every task and verify receipt determinism against any existing cached receipt.
 - `--cas-only` (`run` only) — Commit task outputs to the CAS without materializing outputs into `--workspace`.
+- `--verify-inputs` (`run` only) — Re-hash declared workspace inputs after task execution and before committing to CAS to detect external mid-run workspace drift (`ERR_INPUT_MODIFIED_DURING_RUN`, exit `1`).
+- `--against-action <64hex>` (`explain` only) — Diff the task's current action preimage field-by-field against a previously stored `.action` digest in `--cas`.
 - `--json` — Emit canonical single-line JSON on stdout for command results and canonical `mtc.error.v1` JSON on stderr for errors.
 
 ## Exit Codes
@@ -168,8 +172,8 @@ Every `ERR_*` error code maps 1:1 to a stable exit code (`src/error.rs`):
 | Exit Code | Meaning | Representative Error Codes |
 |---|---|---|
 | `0` | Success | — |
-| `1` | Domain, CAS integrity, or hermeticity failure | `ERR_CAS_CORRUPT`, `ERR_UNDECLARED_INPUT`, `ERR_NONDETERMINISTIC_ACTION`, `ERR_INPUT_NOT_FOUND`, `ERR_MISSING_ENV`, `ERR_ACTION_FAILED`, `ERR_MISSING_OUTPUT`, `ERR_UNDECLARED_OUTPUT` |
-| `2` | CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap | `ERR_CLI_USAGE`, `ERR_JSON_*`, `ERR_UNKNOWN_ACTION`, `ERR_TASK_CYCLE`, `ERR_RESERVED_PATH`, `ERR_PATH_IN_CAS`, `ERR_PATH_CONFLICT`, `ERR_CAS_VERSION_MISMATCH`, `ERR_SYMLINK_FORBIDDEN`, `ERR_RESOURCE_LIMIT` |
+| `1` | Domain, CAS integrity, or hermeticity failure | `ERR_CAS_CORRUPT`, `ERR_UNDECLARED_INPUT`, `ERR_NONDETERMINISTIC_ACTION`, `ERR_INPUT_NOT_FOUND`, `ERR_MISSING_ENV`, `ERR_ACTION_FAILED`, `ERR_MISSING_OUTPUT`, `ERR_UNDECLARED_OUTPUT`, `ERR_INPUT_MODIFIED_DURING_RUN` |
+| `2` | CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap | `ERR_CLI_USAGE`, `ERR_UNKNOWN_TASK`, `ERR_JSON_*`, `ERR_UNKNOWN_ACTION`, `ERR_TASK_CYCLE`, `ERR_RESERVED_PATH`, `ERR_PATH_IN_CAS`, `ERR_PATH_CONFLICT`, `ERR_CAS_VERSION_MISMATCH`, `ERR_SYMLINK_FORBIDDEN`, `ERR_RESOURCE_LIMIT` |
 | `3` | OS I/O or atomic CAS persistence error | `ERR_IO`, `ERR_CAS_WRITE_FAILED` |
 
 Canonical JSON schemas:
@@ -178,6 +182,7 @@ Canonical JSON schemas:
 |---|---|---|
 | `mtc.plan.v1` | `plan --json` (stdout) | `schema`, `order`, `tasks[]` (`task_id`, `status`, `action_digest`, `cached_output_tree`, `dirty_deps`) |
 | `mtc.run.v1` | `run --json` (stdout) | `schema`, `order`, `summary` (`executed`, `cache_hits`), `tasks[]` (`task_id`, `status`, `action_digest`, `input_tree_digest`, `output_tree_digest`, `receipt_sha256`) |
+| `mtc.explain.v1` | `explain --json` (stdout) | `schema`, `task_id`, `cache_status`, `cached_output_tree`, `dirty_deps`, `action_digest`, `fingerprint_digest`, `argv_digest`, `env_digest`, `input_tree_digest`, `action_preimage_bytes`, `inputs[]`, `dep_output_digests`, `against_action`, `changes[]` |
 | `mtc.verify-cas.v1` | `verify-cas --json` (stdout) | `schema`, `status`, `blobs`, `trees`, `actions`, `receipts`, `total_bytes`, `tmp_leftovers`, `corrupt[]` (`object`, `reason`) |
 | `mtc.audit.v1` | `audit-hermetic --json` (stdout) | `schema`, `status`, `error_code`, `order`, `tasks[]` (`task_id`, `verdict`, `error_code`, `pass1_code`, `detail`) |
 | `mtc.error.v1` | Any failing `--json` command (stderr) | `schema`, `code`, `exit_code`, `detail` (plus optional `cycle`, `object`, `pass1_code`) |

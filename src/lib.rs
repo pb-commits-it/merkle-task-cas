@@ -9,6 +9,7 @@ pub mod cli;
 pub mod dag;
 pub mod engine;
 pub mod error;
+pub mod fingerprint;
 pub mod json;
 pub mod limits;
 pub mod manifest;
@@ -20,9 +21,15 @@ pub use crate::cas::{CasState, CasStore, CasVerifyReport, CorruptEntry, PutStatu
 pub use crate::dag::topo_sort_lex;
 pub use crate::engine::{
     AuditPassOutcome, AuditVerdict, PlanStatus, RunOptions, RunStatus, TaskPlanEntry, TaskRunEntry,
-    audit_hermetic, classify_audit_passes, plan_dag, run_dag,
+    audit_hermetic, classify_audit_passes, plan_dag, run_dag, run_dag_checked_inputs,
+    run_dag_checked_inputs_with_hook,
 };
 pub use crate::error::{ErrorCode, ExitCode, MtcError};
+pub use crate::fingerprint::{
+    ActionKeyBreakdown, ActionKeyChange, ExplainCacheStatus, ExplainReport, InputFileFingerprint,
+    compute_fingerprint_digest, diff_decoded_action, explain_task, fingerprint_workspace_inputs,
+    verify_workspace_inputs_unchanged,
+};
 pub use crate::limits::ResourceLimits;
 pub use crate::manifest::{
     AuditNondetMode, ConcatInput, CountBytesMode, Manifest, ParsedBuiltin, ReplaceTarget, TaskSpec,

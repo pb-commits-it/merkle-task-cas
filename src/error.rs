@@ -28,9 +28,11 @@ pub enum ErrorCode {
     ActionFailed,
     MissingOutput,
     UndeclaredOutput,
+    InputModifiedDuringRun,
 
     // Exit 2: CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap
     CliUsage,
+    UnknownTask,
     JsonSyntax,
     JsonDuplicateKey,
     JsonDepthLimit,
@@ -77,8 +79,10 @@ impl ErrorCode {
             Self::ActionFailed => "ERR_ACTION_FAILED",
             Self::MissingOutput => "ERR_MISSING_OUTPUT",
             Self::UndeclaredOutput => "ERR_UNDECLARED_OUTPUT",
+            Self::InputModifiedDuringRun => "ERR_INPUT_MODIFIED_DURING_RUN",
 
             Self::CliUsage => "ERR_CLI_USAGE",
+            Self::UnknownTask => "ERR_UNKNOWN_TASK",
             Self::JsonSyntax => "ERR_JSON_SYNTAX",
             Self::JsonDuplicateKey => "ERR_JSON_DUPLICATE_KEY",
             Self::JsonDepthLimit => "ERR_JSON_DEPTH_LIMIT",
@@ -123,9 +127,11 @@ impl ErrorCode {
             | Self::MissingEnv
             | Self::ActionFailed
             | Self::MissingOutput
-            | Self::UndeclaredOutput => ExitCode::DomainFailure,
+            | Self::UndeclaredOutput
+            | Self::InputModifiedDuringRun => ExitCode::DomainFailure,
 
             Self::CliUsage
+            | Self::UnknownTask
             | Self::JsonSyntax
             | Self::JsonDuplicateKey
             | Self::JsonDepthLimit
@@ -170,8 +176,10 @@ impl ErrorCode {
             "ERR_ACTION_FAILED" => Some(Self::ActionFailed),
             "ERR_MISSING_OUTPUT" => Some(Self::MissingOutput),
             "ERR_UNDECLARED_OUTPUT" => Some(Self::UndeclaredOutput),
+            "ERR_INPUT_MODIFIED_DURING_RUN" => Some(Self::InputModifiedDuringRun),
 
             "ERR_CLI_USAGE" => Some(Self::CliUsage),
+            "ERR_UNKNOWN_TASK" => Some(Self::UnknownTask),
             "ERR_JSON_SYNTAX" => Some(Self::JsonSyntax),
             "ERR_JSON_DUPLICATE_KEY" => Some(Self::JsonDuplicateKey),
             "ERR_JSON_DEPTH_LIMIT" => Some(Self::JsonDepthLimit),

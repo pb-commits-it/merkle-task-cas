@@ -11,6 +11,9 @@ pub const TAG_BLOB: &[u8] = b"MTC1:blob\0";
 pub const TAG_TREE: &[u8] = b"MTC1:tree\0";
 pub const TAG_ACTION: &[u8] = b"MTC1:action\0";
 pub const TAG_RECEIPT: &[u8] = b"MTC1:receipt\0";
+pub const TAG_FINGERPRINT: &[u8] = b"MTC1:fingerprint\0";
+pub const TAG_ARGV: &[u8] = b"MTC1:argv\0";
+pub const TAG_ENV: &[u8] = b"MTC1:env\0";
 
 /// Normalized MTC1 tree entry mode tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -72,6 +75,32 @@ pub fn hash_blob_bytes(bytes: &[u8]) -> Digest {
     hasher.update(TAG_BLOB);
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
+    hasher.finalize()
+}
+
+/// Computes canonical domain-separated `MTC1:argv\0` digest using little-endian `u32` length-prefixed framing.
+pub fn hash_argv_canonical(argv: &[String]) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(TAG_ARGV);
+    hasher.update(&(argv.len() as u32).to_le_bytes());
+    for arg in argv {
+        hasher.update(&(arg.len() as u32).to_le_bytes());
+        hasher.update(arg.as_bytes());
+    }
+    hasher.finalize()
+}
+
+/// Computes canonical domain-separated `MTC1:env\0` digest using little-endian `u32` length-prefixed framing.
+pub fn hash_env_canonical(env: &BTreeMap<String, String>) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(TAG_ENV);
+    hasher.update(&(env.len() as u32).to_le_bytes());
+    for (k, v) in env {
+        hasher.update(&(k.len() as u32).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update(&(v.len() as u32).to_le_bytes());
+        hasher.update(v.as_bytes());
+    }
     hasher.finalize()
 }
 

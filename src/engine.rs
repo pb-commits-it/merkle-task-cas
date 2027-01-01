@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 
 use crate::action::{
     ActionContext, ProducedOutput, copy_file_into_sandbox, execute_task_in_sandbox,
-    materialize_outputs_to_workspace, snapshot_input_into_sandbox, stage_cas_blob_by_copy,
+    materialize_outputs_to_workspace, snapshot_input_into_sandbox,
+    snapshot_input_into_sandbox_fingerprinted, stage_cas_blob_by_copy,
 };
 use crate::cas::{CasState, CasStore};
 use crate::dag;
 use crate::error::{ErrorCode, MtcError};
+use crate::fingerprint::{InputFileFingerprint, verify_workspace_inputs_unchanged};
 use crate::limits::ResourceLimits;
 use crate::manifest::{DEFAULT_CAS_REL, Manifest, TaskSpec, validate_manifest_cas_exclusion};
 use crate::merkle::{
@@ -450,7 +452,41 @@ pub fn run_dag(
     manifest: &Manifest,
     opts: RunOptions,
 ) -> Result<Vec<TaskRunEntry>, MtcError> {
-    run_dag_inner(workspace, cas, manifest, opts, false, true)
+    run_dag_inner(workspace, cas, manifest, opts, false, true, false, |_| {})
+}
+
+/// Executes the DAG identically to `run_dag`, plus verifies after each executed task (and before
+/// any CAS commit for that task) that no declared workspace input was modified or removed externally
+/// during execution (`ERR_INPUT_MODIFIED_DURING_RUN`, exit `1`).
+pub fn run_dag_checked_inputs(
+    workspace: &Path,
+    cas: &CasStore,
+    manifest: &Manifest,
+    opts: RunOptions,
+) -> Result<Vec<TaskRunEntry>, MtcError> {
+    run_dag_checked_inputs_with_hook(workspace, cas, manifest, opts, |_| {})
+}
+
+/// Executes the DAG with post-execution workspace-drift verification, invoking `after_task_exec`
+/// with each executed task ID immediately after sandbox execution and prior to input-stability
+/// verification and CAS commits.
+pub fn run_dag_checked_inputs_with_hook<F: FnMut(&str)>(
+    workspace: &Path,
+    cas: &CasStore,
+    manifest: &Manifest,
+    opts: RunOptions,
+    after_task_exec: F,
+) -> Result<Vec<TaskRunEntry>, MtcError> {
+    run_dag_inner(
+        workspace,
+        cas,
+        manifest,
+        opts,
+        false,
+        true,
+        true,
+        after_task_exec,
+    )
 }
 
 /// Fault-injection variant (`mutants` feature) of `run_dag`: encodes `dep_output_digests` as `U32(0)` in `preimage_action`.
@@ -462,7 +498,7 @@ pub fn run_dag_mutant_zero_deps(
     manifest: &Manifest,
     opts: RunOptions,
 ) -> Result<Vec<TaskRunEntry>, MtcError> {
-    run_dag_inner(workspace, cas, manifest, opts, true, true)
+    run_dag_inner(workspace, cas, manifest, opts, true, true, false, |_| {})
 }
 
 /// Fault-injection variant (`mutants` feature) of `run_dag`: skips `.blob` SHA-256 verification on cache hit.
@@ -474,16 +510,19 @@ pub fn run_dag_mutant_no_verify_on_read(
     manifest: &Manifest,
     opts: RunOptions,
 ) -> Result<Vec<TaskRunEntry>, MtcError> {
-    run_dag_inner(workspace, cas, manifest, opts, false, false)
+    run_dag_inner(workspace, cas, manifest, opts, false, false, false, |_| {})
 }
 
-fn run_dag_inner(
+#[allow(clippy::too_many_arguments)]
+fn run_dag_inner<F: FnMut(&str)>(
     workspace: &Path,
     cas: &CasStore,
     manifest: &Manifest,
     opts: RunOptions,
     mutant_zero_deps: bool,
     verify_blobs_on_read: bool,
+    verify_inputs: bool,
+    mut after_task_exec: F,
 ) -> Result<Vec<TaskRunEntry>, MtcError> {
     verify_open_flags_self_test()?;
     let ws_canon = canonicalize_dir(workspace)?;
@@ -510,12 +549,19 @@ fn run_dag_inner(
         // Single-read hash-what-you-stage: create private 0o700 sandbox in <cas>/sandboxes/.
         let sandbox = TempDirGuard::create_in(&sandbox_parent, "run")?;
         let mut input_map: BTreeMap<RelPath, (ModeTag, Digest)> = BTreeMap::new();
+        let mut input_fingerprints: Vec<InputFileFingerprint> =
+            Vec::with_capacity(task.inputs.len());
         let mut staged_paths: BTreeSet<RelPath> = BTreeSet::new();
 
         for rel in &task.inputs {
-            let (mode_tag, blob_digest, _) =
-                snapshot_input_into_sandbox(&ws_canon, sandbox.path(), rel, &opts.limits)?;
-            input_map.insert(rel.clone(), (mode_tag, blob_digest));
+            let fp = snapshot_input_into_sandbox_fingerprinted(
+                &ws_canon,
+                sandbox.path(),
+                rel,
+                &opts.limits,
+            )?;
+            input_map.insert(rel.clone(), (fp.mode_tag, fp.blob_digest));
+            input_fingerprints.push(fp);
             staged_paths.insert(rel.clone());
         }
         let input_tree_digest = build_tree_hierarchy(&input_map, &opts.limits)?.root_digest;
@@ -687,6 +733,11 @@ fn run_dag_inner(
             limits: opts.limits.clone(),
         };
         let produced = execute_task_in_sandbox(task, &ctx, &staged_paths)?;
+
+        after_task_exec(&task.id);
+        if verify_inputs {
+            verify_workspace_inputs_unchanged(&ws_canon, &input_fingerprints, &opts.limits)?;
+        }
 
         // Commit to CAS in strict children-before-parents order:
         // (a) all output .blobs -> (b) bottom-up .trees -> (c) .action -> (d) .receipt.

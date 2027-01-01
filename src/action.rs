@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::cas::CasStore;
@@ -614,6 +614,18 @@ pub fn snapshot_input_into_sandbox(
     rel: &RelPath,
     limits: &ResourceLimits,
 ) -> Result<(ModeTag, Digest, u64), MtcError> {
+    let fp = snapshot_input_into_sandbox_fingerprinted(ws_canon, sandbox_root, rel, limits)?;
+    Ok((fp.mode_tag, fp.blob_digest, fp.byte_len))
+}
+
+/// Single-read hash-what-you-stage returning the full `InputFileFingerprint` (`dev`, `ino`, mode,
+/// byte length, and blob digest) from the already-opened file descriptor with zero extra reads.
+pub fn snapshot_input_into_sandbox_fingerprinted(
+    ws_canon: &Path,
+    sandbox_root: &Path,
+    rel: &RelPath,
+    limits: &ResourceLimits,
+) -> Result<crate::fingerprint::InputFileFingerprint, MtcError> {
     let (mut src, fmeta, mode_tag) = open_regular_jailed(ws_canon, rel)?;
     let dst_path = prepare_new_output_path(sandbox_root, rel)?;
     let mut dst = create_new_output_file(&dst_path)?;
@@ -626,7 +638,14 @@ pub fn snapshot_input_into_sandbox(
         Some(&mut dst),
     )?;
     set_output_mode(&dst_path, mode_tag)?;
-    Ok((mode_tag, digest, len))
+    Ok(crate::fingerprint::InputFileFingerprint {
+        path: rel.clone(),
+        mode_tag,
+        byte_len: len,
+        blob_digest: digest,
+        dev: fmeta.dev(),
+        ino: fmeta.ino(),
+    })
 }
 
 /// Stages a verified CAS blob into `sandbox_root` strictly by **copy** (never hard-link CAS

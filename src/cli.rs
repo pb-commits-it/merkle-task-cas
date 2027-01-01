@@ -8,16 +8,19 @@ use std::path::{Path, PathBuf};
 use crate::cas::{CasStore, CasVerifyReport, verify_cas};
 use crate::engine::{
     AuditVerdict, PlanStatus, RunOptions, RunStatus, TaskPlanEntry, TaskRunEntry, audit_hermetic,
-    plan_dag, run_dag,
+    plan_dag, run_dag, run_dag_checked_inputs,
 };
 use crate::error::{ErrorCode, ExitCode, MtcError};
+use crate::fingerprint::{ActionKeyChange, ExplainCacheStatus, ExplainReport, explain_task};
 use crate::json::{self, JsonNumber, JsonValue};
 use crate::limits::ResourceLimits;
 use crate::manifest::{DEFAULT_CAS_REL, parse_manifest_with_cas};
+use crate::merkle::ModeTag;
 use crate::path::{
     O_NOFOLLOW, O_NONBLOCK, canonicalize_dir, read_file_bounded, resolve_cas_rel_within_workspace,
     verify_open_flags_self_test,
 };
+use crate::sha256::Digest;
 
 #[derive(Debug)]
 enum Command {
@@ -35,6 +38,15 @@ enum Command {
         cas: Option<PathBuf>,
         no_cache: bool,
         cas_only: bool,
+        verify_inputs: bool,
+        json: bool,
+    },
+    Explain {
+        workspace: PathBuf,
+        manifest: PathBuf,
+        task: String,
+        cas: Option<PathBuf>,
+        against_action: Option<Digest>,
         json: bool,
     },
     VerifyCas {
@@ -112,6 +124,7 @@ pub fn run_os_args<W1: Write, W2: Write>(
             cas,
             no_cache,
             cas_only,
+            verify_inputs,
             json,
         } => match exec_run(
             &workspace,
@@ -119,6 +132,7 @@ pub fn run_os_args<W1: Write, W2: Write>(
             cas.as_deref(),
             no_cache,
             cas_only,
+            verify_inputs,
             &limits,
         ) {
             Ok(entries) => {
@@ -126,6 +140,38 @@ pub fn run_os_args<W1: Write, W2: Write>(
                     format_run_json(&entries)
                 } else {
                     format_run_human(&entries)
+                };
+                if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
+                    emit_error(&e, json, stderr);
+                    return e.exit_code().as_u8();
+                }
+                ExitCode::Success.as_u8()
+            }
+            Err(e) => {
+                emit_error(&e, json, stderr);
+                e.exit_code().as_u8()
+            }
+        },
+        Command::Explain {
+            workspace,
+            manifest,
+            task,
+            cas,
+            against_action,
+            json,
+        } => match exec_explain(
+            &workspace,
+            &manifest,
+            &task,
+            cas.as_deref(),
+            against_action,
+            &limits,
+        ) {
+            Ok(report) => {
+                let output = if json {
+                    format_explain_json(&report)
+                } else {
+                    format_explain_human(&report)
                 };
                 if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
                     emit_error(&e, json, stderr);
@@ -233,7 +279,7 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
     if args.len() < 2 {
         return Err(MtcError::new(
             ErrorCode::CliUsage,
-            "missing subcommand; expected plan | run | verify-cas | audit-hermetic",
+            "missing subcommand; expected plan | run | explain | verify-cas | audit-hermetic",
         ));
     }
 
@@ -314,6 +360,7 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
             let mut cas: Option<PathBuf> = None;
             let mut no_cache = false;
             let mut cas_only = false;
+            let mut verify_inputs = false;
             let mut json = false;
             let mut i = 0usize;
             while i < rest.len() {
@@ -343,6 +390,10 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
                         cas_only = true;
                         i += 1;
                     }
+                    "--verify-inputs" => {
+                        verify_inputs = true;
+                        i += 1;
+                    }
                     "--json" => {
                         json = true;
                         i += 1;
@@ -365,6 +416,84 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
                 cas,
                 no_cache,
                 cas_only,
+                verify_inputs,
+                json,
+            })
+        }
+
+        "explain" => {
+            let mut workspace: Option<PathBuf> = None;
+            let mut manifest: Option<PathBuf> = None;
+            let mut task: Option<String> = None;
+            let mut cas: Option<PathBuf> = None;
+            let mut against_action: Option<Digest> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--workspace" => {
+                        set_once(
+                            &mut workspace,
+                            take_flag_val(rest, &mut i, "--workspace")?,
+                            "--workspace",
+                        )?;
+                    }
+                    "--manifest" => {
+                        set_once(
+                            &mut manifest,
+                            take_flag_val(rest, &mut i, "--manifest")?,
+                            "--manifest",
+                        )?;
+                    }
+                    "--task" => {
+                        let val = take_str_val(rest, &mut i, "--task")?;
+                        set_once_str(&mut task, val, "--task")?;
+                    }
+                    "--cas" => {
+                        set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--against-action" => {
+                        let hex = take_str_val(rest, &mut i, "--against-action")?;
+                        let digest = Digest::from_hex_lower(&hex).ok_or_else(|| {
+                            MtcError::new(
+                                ErrorCode::CliUsage,
+                                format!(
+                                    "explain: invalid --against-action digest {hex:?}; expected 64 lowercase hex chars"
+                                ),
+                            )
+                        })?;
+                        if against_action.is_some() {
+                            return Err(MtcError::new(
+                                ErrorCode::CliUsage,
+                                "duplicate flag --against-action",
+                            ));
+                        }
+                        against_action = Some(digest);
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(MtcError::new(
+                            ErrorCode::CliUsage,
+                            format!("explain: unexpected argument {other:?}"),
+                        ));
+                    }
+                }
+            }
+            Ok(Command::Explain {
+                workspace: workspace.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "explain: missing --workspace <dir>")
+                })?,
+                manifest: manifest.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "explain: missing --manifest <file>")
+                })?,
+                task: task.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "explain: missing --task <id>")
+                })?,
+                cas,
+                against_action,
                 json,
             })
         }
@@ -471,7 +600,29 @@ fn take_flag_val(rest: &[&str], idx: &mut usize, flag: &str) -> Result<PathBuf, 
     Ok(PathBuf::from(val))
 }
 
+fn take_str_val(rest: &[&str], idx: &mut usize, flag: &str) -> Result<String, MtcError> {
+    let Some(&val) = rest.get(*idx + 1) else {
+        return Err(MtcError::new(
+            ErrorCode::CliUsage,
+            format!("flag {flag} requires a value"),
+        ));
+    };
+    *idx += 2;
+    Ok(val.to_owned())
+}
+
 fn set_once(slot: &mut Option<PathBuf>, val: PathBuf, flag: &str) -> Result<(), MtcError> {
+    if slot.is_some() {
+        return Err(MtcError::new(
+            ErrorCode::CliUsage,
+            format!("duplicate flag {flag}"),
+        ));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+fn set_once_str(slot: &mut Option<String>, val: String, flag: &str) -> Result<(), MtcError> {
     if slot.is_some() {
         return Err(MtcError::new(
             ErrorCode::CliUsage,
@@ -553,6 +704,7 @@ fn exec_run(
     cas_opt: Option<&Path>,
     no_cache: bool,
     cas_only: bool,
+    verify_inputs: bool,
     limits: &ResourceLimits,
 ) -> Result<Vec<TaskRunEntry>, MtcError> {
     verify_open_flags_self_test()?;
@@ -564,15 +716,42 @@ fn exec_run(
     let raw = read_manifest_file(manifest_path, limits)?;
     let manifest = parse_manifest_with_cas(&raw, cas_rel.as_deref(), limits)?;
     let store = CasStore::new(cas_path);
-    run_dag(
+    let opts = RunOptions {
+        no_cache,
+        cas_only,
+        limits: limits.clone(),
+    };
+    if verify_inputs {
+        run_dag_checked_inputs(&ws_canon, &store, &manifest, opts)
+    } else {
+        run_dag(&ws_canon, &store, &manifest, opts)
+    }
+}
+
+fn exec_explain(
+    workspace: &Path,
+    manifest_path: &Path,
+    task_id: &str,
+    cas_opt: Option<&Path>,
+    against_action: Option<Digest>,
+    limits: &ResourceLimits,
+) -> Result<ExplainReport, MtcError> {
+    verify_open_flags_self_test()?;
+    let ws_canon = canonicalize_dir(workspace)?;
+    let cas_path = cas_opt
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ws_canon.join(DEFAULT_CAS_REL));
+    let cas_rel = resolve_cas_rel_within_workspace(&ws_canon, &cas_path)?;
+    let raw = read_manifest_file(manifest_path, limits)?;
+    let manifest = parse_manifest_with_cas(&raw, cas_rel.as_deref(), limits)?;
+    let store = CasStore::new(cas_path);
+    explain_task(
         &ws_canon,
         &store,
         &manifest,
-        RunOptions {
-            no_cache,
-            cas_only,
-            limits: limits.clone(),
-        },
+        task_id,
+        against_action,
+        limits,
     )
 }
 
@@ -958,10 +1137,265 @@ fn format_audit_human(verdicts: &[(String, AuditVerdict)]) -> String {
     out
 }
 
+pub(crate) fn action_key_change_to_json(change: &ActionKeyChange) -> JsonValue {
+    let mut obj = BTreeMap::new();
+    match change {
+        ActionKeyChange::TaskIdChanged { from, to } => {
+            obj.insert("from".to_owned(), JsonValue::String(from.clone()));
+            obj.insert(
+                "kind".to_owned(),
+                JsonValue::String("task_id_changed".to_owned()),
+            );
+            obj.insert("to".to_owned(), JsonValue::String(to.clone()));
+        }
+        ActionKeyChange::ArgvChanged { from, to } => {
+            obj.insert(
+                "from".to_owned(),
+                JsonValue::Array(from.iter().cloned().map(JsonValue::String).collect()),
+            );
+            obj.insert(
+                "kind".to_owned(),
+                JsonValue::String("argv_changed".to_owned()),
+            );
+            obj.insert(
+                "to".to_owned(),
+                JsonValue::Array(to.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
+        ActionKeyChange::EnvAdded { key, value } => {
+            obj.insert("key".to_owned(), JsonValue::String(key.clone()));
+            obj.insert("kind".to_owned(), JsonValue::String("env_added".to_owned()));
+            obj.insert("value".to_owned(), JsonValue::String(value.clone()));
+        }
+        ActionKeyChange::EnvRemoved { key, value } => {
+            obj.insert("key".to_owned(), JsonValue::String(key.clone()));
+            obj.insert(
+                "kind".to_owned(),
+                JsonValue::String("env_removed".to_owned()),
+            );
+            obj.insert("value".to_owned(), JsonValue::String(value.clone()));
+        }
+        ActionKeyChange::EnvChanged { key, from, to } => {
+            obj.insert("from".to_owned(), JsonValue::String(from.clone()));
+            obj.insert("key".to_owned(), JsonValue::String(key.clone()));
+            obj.insert(
+                "kind".to_owned(),
+                JsonValue::String("env_changed".to_owned()),
+            );
+            obj.insert("to".to_owned(), JsonValue::String(to.clone()));
+        }
+        ActionKeyChange::InputTreeChanged { from, to } => {
+            obj.insert("from".to_owned(), JsonValue::String(from.to_hex()));
+            obj.insert(
+                "kind".to_owned(),
+                JsonValue::String("input_tree_changed".to_owned()),
+            );
+            obj.insert("to".to_owned(), JsonValue::String(to.to_hex()));
+        }
+        ActionKeyChange::DepAdded { dep_id, digest } => {
+            obj.insert("dep_id".to_owned(), JsonValue::String(dep_id.clone()));
+            obj.insert("digest".to_owned(), JsonValue::String(digest.to_hex()));
+            obj.insert("kind".to_owned(), JsonValue::String("dep_added".to_owned()));
+        }
+        ActionKeyChange::DepRemoved { dep_id, digest } => {
+            obj.insert("dep_id".to_owned(), JsonValue::String(dep_id.clone()));
+            obj.insert("digest".to_owned(), JsonValue::String(digest.to_hex()));
+            obj.insert(
+                "kind".to_owned(),
+                JsonValue::String("dep_removed".to_owned()),
+            );
+        }
+        ActionKeyChange::DepChanged { dep_id, from, to } => {
+            obj.insert("dep_id".to_owned(), JsonValue::String(dep_id.clone()));
+            obj.insert("from".to_owned(), JsonValue::String(from.to_hex()));
+            obj.insert(
+                "kind".to_owned(),
+                JsonValue::String("dep_changed".to_owned()),
+            );
+            obj.insert("to".to_owned(), JsonValue::String(to.to_hex()));
+        }
+        ActionKeyChange::DeclaredOutputsChanged { added, removed } => {
+            obj.insert(
+                "added".to_owned(),
+                JsonValue::Array(added.iter().cloned().map(JsonValue::String).collect()),
+            );
+            obj.insert(
+                "kind".to_owned(),
+                JsonValue::String("declared_outputs_changed".to_owned()),
+            );
+            obj.insert(
+                "removed".to_owned(),
+                JsonValue::Array(removed.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
+    }
+    JsonValue::Object(obj)
+}
+
+fn format_explain_json(report: &ExplainReport) -> String {
+    let b = &report.breakdown;
+    let inputs_arr = b
+        .inputs
+        .iter()
+        .map(|fp| {
+            let mode_str = match fp.mode_tag {
+                ModeTag::RegularFile => "regular",
+                ModeTag::ExecutableFile => "executable",
+                ModeTag::Directory => "directory",
+            };
+            let mut m = BTreeMap::new();
+            m.insert(
+                "blob_digest".to_owned(),
+                JsonValue::String(fp.blob_digest.to_hex()),
+            );
+            m.insert(
+                "byte_len".to_owned(),
+                JsonValue::Number(JsonNumber::U64(fp.byte_len)),
+            );
+            m.insert("mode".to_owned(), JsonValue::String(mode_str.to_owned()));
+            m.insert(
+                "path".to_owned(),
+                JsonValue::String(fp.path.as_str().to_owned()),
+            );
+            JsonValue::Object(m)
+        })
+        .collect();
+
+    let mut dep_map = BTreeMap::new();
+    for (dep_id, d) in &b.dep_output_digests {
+        dep_map.insert(dep_id.clone(), JsonValue::String(d.to_hex()));
+    }
+
+    let (status_str, cached_tree, dirty_deps) = match &report.cache_status {
+        ExplainCacheStatus::CacheHit { cached_output_tree } => (
+            "cache_hit",
+            JsonValue::String(cached_output_tree.to_hex()),
+            Vec::new(),
+        ),
+        ExplainCacheStatus::DirtyDirect => ("dirty_direct", JsonValue::Null, Vec::new()),
+        ExplainCacheStatus::DirtyTransitive { dirty_deps } => (
+            "dirty_transitive",
+            JsonValue::Null,
+            dirty_deps.iter().cloned().map(JsonValue::String).collect(),
+        ),
+    };
+
+    let changes_arr = report
+        .changes
+        .iter()
+        .map(action_key_change_to_json)
+        .collect();
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "action_digest".to_owned(),
+        JsonValue::String(b.action_digest.to_hex()),
+    );
+    root.insert(
+        "action_preimage_bytes".to_owned(),
+        JsonValue::Number(JsonNumber::U64(b.action_preimage_bytes as u64)),
+    );
+    root.insert(
+        "against_action".to_owned(),
+        match report.against_action {
+            Some(d) => JsonValue::String(d.to_hex()),
+            None => JsonValue::Null,
+        },
+    );
+    root.insert(
+        "argv_digest".to_owned(),
+        JsonValue::String(b.argv_digest.to_hex()),
+    );
+    root.insert(
+        "cache_status".to_owned(),
+        JsonValue::String(status_str.to_owned()),
+    );
+    root.insert("cached_output_tree".to_owned(), cached_tree);
+    root.insert("changes".to_owned(), JsonValue::Array(changes_arr));
+    root.insert("dep_output_digests".to_owned(), JsonValue::Object(dep_map));
+    root.insert("dirty_deps".to_owned(), JsonValue::Array(dirty_deps));
+    root.insert(
+        "env_digest".to_owned(),
+        JsonValue::String(b.env_digest.to_hex()),
+    );
+    root.insert(
+        "fingerprint_digest".to_owned(),
+        JsonValue::String(b.fingerprint_digest.to_hex()),
+    );
+    root.insert(
+        "input_tree_digest".to_owned(),
+        JsonValue::String(b.input_tree_digest.to_hex()),
+    );
+    root.insert("inputs".to_owned(), JsonValue::Array(inputs_arr));
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.explain.v1".to_owned()),
+    );
+    root.insert("task_id".to_owned(), JsonValue::String(b.task_id.clone()));
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_explain_human(report: &ExplainReport) -> String {
+    use std::fmt::Write;
+    let b = &report.breakdown;
+    let mut out = String::new();
+    let status = match &report.cache_status {
+        ExplainCacheStatus::CacheHit { cached_output_tree } => {
+            format!("cache_hit (output_tree={})", cached_output_tree.to_hex())
+        }
+        ExplainCacheStatus::DirtyDirect => "dirty_direct".to_owned(),
+        ExplainCacheStatus::DirtyTransitive { dirty_deps } => {
+            format!("dirty_transitive (dirty_deps=[{}])", dirty_deps.join(","))
+        }
+    };
+    let _ = writeln!(out, "task_id={} cache_status={status}", b.task_id);
+    let _ = writeln!(
+        out,
+        "action_digest={} preimage_bytes={}",
+        b.action_digest.to_hex(),
+        b.action_preimage_bytes
+    );
+    let _ = writeln!(out, "fingerprint_digest={}", b.fingerprint_digest.to_hex());
+    let _ = writeln!(
+        out,
+        "argv_digest={} env_digest={} input_tree_digest={}",
+        b.argv_digest.to_hex(),
+        b.env_digest.to_hex(),
+        b.input_tree_digest.to_hex()
+    );
+    for fp in &b.inputs {
+        let mode = match fp.mode_tag {
+            ModeTag::RegularFile => "regular",
+            ModeTag::ExecutableFile => "executable",
+            ModeTag::Directory => "directory",
+        };
+        let _ = writeln!(
+            out,
+            "input {} mode={mode} bytes={} blob={}",
+            fp.path.as_str(),
+            fp.byte_len,
+            fp.blob_digest.to_hex()
+        );
+    }
+    if let Some(prev) = report.against_action {
+        let _ = writeln!(
+            out,
+            "against_action={} changes={}",
+            prev.to_hex(),
+            report.changes.len()
+        );
+        for c in &report.changes {
+            let _ = writeln!(out, "change {c:?}");
+        }
+    }
+    out
+}
+
 fn usage_text() -> &'static str {
     "Usage:\n\
      \x20 merkle-task-cas plan           --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n\
-     \x20 merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--json]\n\
+     \x20 merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--verify-inputs] [--json]\n\
+     \x20 merkle-task-cas explain        --workspace <dir> --manifest <file> --task <id> [--cas <dir>] [--against-action <64hex>] [--json]\n\
      \x20 merkle-task-cas verify-cas     --cas <dir> [--json]\n\
      \x20 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n"
 }

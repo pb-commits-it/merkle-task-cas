@@ -21,6 +21,28 @@ use crate::sha256::{Digest, Sha256};
 pub const TAG_PIN: &[u8] = b"MTC1:pin\0";
 pub const TAG_GC_JOURNAL: &[u8] = b"MTC1:gc-journal\0";
 
+/// Multiplier applied to write caps during GC and verification scans so an over-cap store can
+/// always be inspected and reclaimed back under budget while maintaining a hard scan ceiling.
+const GC_OVERCAP_SCAN_MULTIPLIER: usize = 4;
+
+pub(crate) fn gc_scan_max_objects(limits: &ResourceLimits) -> usize {
+    limits
+        .max_cas_objects
+        .saturating_mul(GC_OVERCAP_SCAN_MULTIPLIER)
+}
+
+pub(crate) fn gc_scan_max_bytes(limits: &ResourceLimits) -> u64 {
+    limits
+        .max_cas_total_bytes
+        .saturating_mul(GC_OVERCAP_SCAN_MULTIPLIER as u64)
+}
+
+pub(crate) fn gc_journal_max_bytes(limits: &ResourceLimits) -> usize {
+    limits
+        .max_gc_journal_bytes
+        .saturating_mul(GC_OVERCAP_SCAN_MULTIPLIER)
+}
+
 /// Lock holder role recorded in `mtc.lock.v1` files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockHolder {
@@ -160,8 +182,21 @@ pub struct CasWriterLease {
 impl CasWriterLease {
     /// Acquires a shared writer lease on `cas`, initializing the CAS store first if needed.
     pub fn acquire(cas: &CasStore, limits: &ResourceLimits) -> Result<Self, MtcError> {
-        let canon = cas.ensure_initialized(limits)?;
-        check_no_blocking_gc_for_writer(&canon, limits)?;
+        Self::acquire_inner(cas, limits, false, false)
+    }
+
+    fn acquire_inner(
+        cas: &CasStore,
+        limits: &ResourceLimits,
+        allow_overcap: bool,
+        allow_pending_journal: bool,
+    ) -> Result<Self, MtcError> {
+        let canon = if allow_overcap {
+            cas.ensure_initialized_layout_only()?
+        } else {
+            cas.ensure_initialized(limits)?
+        };
+        check_no_blocking_gc_for_writer(&canon, limits, allow_pending_journal)?;
 
         let leases_dir = ensure_parent_dirs_no_symlink(&canon, &["journal", "leases"], 0o755)?;
         let pid = std::process::id();
@@ -189,9 +224,9 @@ impl CasWriterLease {
             max_lock_bytes: limits.max_lock_file_bytes,
         };
 
-        // Dekker post-publish check: verify no GC lock, reclaim breaker, or pending journal
-        // appeared concurrently while we published our lease.
-        if let Err(e) = check_no_blocking_gc_for_writer(&canon, limits) {
+        // Dekker post-publish check: verify no GC lock, reclaim breaker, or (when disallowed)
+        // pending journal appeared concurrently while we published our lease.
+        if let Err(e) = check_no_blocking_gc_for_writer(&canon, limits, allow_pending_journal) {
             drop(lease);
             return Err(e);
         }
@@ -264,7 +299,7 @@ impl CasGcLock {
         break_stale_lock: bool,
         limits: &ResourceLimits,
     ) -> Result<(Self, bool), MtcError> {
-        let canon = cas.ensure_initialized(limits)?;
+        let canon = cas.ensure_initialized_layout_only()?;
         let journal_dir = ensure_parent_dirs_no_symlink(&canon, &["journal"], 0o755)?;
         let gc_lock_path = journal_dir.join("gc.lock");
         let our_rec = current_host_lock_record(LockHolder::Gc);
@@ -728,6 +763,10 @@ pub fn pin_manifest_receipts(
 }
 
 /// Removes a named pin-set `<cas>/pins/<name>.pin` under `CasWriterLease`.
+///
+/// Removing a pin root cannot add objects or make a journaled object live, so removal is allowed
+/// on over-cap stores and while a pending `journal/gc.journal` exists (provided no `gc.lock` or
+/// `gc.lock.reclaim` is held).
 pub fn pin_remove(cas: &CasStore, name: &str, limits: &ResourceLimits) -> Result<(), MtcError> {
     if !is_valid_pin_name(name) {
         return Err(MtcError::new(
@@ -735,7 +774,13 @@ pub fn pin_remove(cas: &CasStore, name: &str, limits: &ResourceLimits) -> Result
             format!("invalid pin name {name:?}"),
         ));
     }
-    let lease = CasWriterLease::acquire(cas, limits)?;
+    if matches!(cas.check_version_readonly()?, CasState::Uninitialized) {
+        return Err(MtcError::new(
+            ErrorCode::PinNotFound,
+            format!("pin {name:?} not found"),
+        ));
+    }
+    let lease = CasWriterLease::acquire_inner(cas, limits, true, true)?;
     let canon = lease.canon_root();
     let pins_dir = canon.join("pins");
     let fname = format!("{name}.pin");
@@ -980,13 +1025,13 @@ pub fn gc_cas_with_observer<F: FnMut(GcEvent)>(
         sweep_entries: all_entries,
     };
     let journal_bytes = encode_gc_journal_json(&journal);
-    if journal_bytes.len() > opts.limits.max_gc_journal_bytes {
+    let max_jbytes = gc_journal_max_bytes(&opts.limits);
+    if journal_bytes.len() > max_jbytes {
         return Err(MtcError::new(
             ErrorCode::ResourceLimit,
             format!(
-                "GC journal size {} exceeds MAX_GC_JOURNAL_BYTES ({})",
+                "GC journal size {} exceeds GC journal cap ({max_jbytes})",
                 journal_bytes.len(),
-                opts.limits.max_gc_journal_bytes
             ),
         ));
     }
@@ -1428,10 +1473,11 @@ fn mark_tree_closure(
         closure
             .reachable_rel_paths
             .insert(sharded_rel_path("objects", td, "tree"));
-        if closure.reachable_rel_paths.len() > limits.max_cas_objects {
+        let max_scan_objs = gc_scan_max_objects(limits);
+        if closure.reachable_rel_paths.len() > max_scan_objs {
             return Err(MtcError::new(
                 ErrorCode::ResourceLimit,
-                "reachable object count exceeds MAX_CAS_OBJECTS",
+                "reachable object count exceeds GC scan ceiling",
             ));
         }
 
@@ -1454,10 +1500,10 @@ fn mark_tree_closure(
                             entry.child_digest,
                             "blob",
                         ));
-                        if closure.reachable_rel_paths.len() > limits.max_cas_objects {
+                        if closure.reachable_rel_paths.len() > max_scan_objs {
                             return Err(MtcError::new(
                                 ErrorCode::ResourceLimit,
-                                "reachable object count exceeds MAX_CAS_OBJECTS",
+                                "reachable object count exceeds GC scan ceiling",
                             ));
                         }
                     }
@@ -1814,12 +1860,12 @@ fn scan_cas_inventory(canon: &Path, limits: &ResourceLimits) -> Result<CasInvent
                     let sz = meta.len();
                     objects.insert(rel, sz);
                     total_bytes = total_bytes.saturating_add(sz);
-                    if objects.len() > limits.max_cas_objects
-                        || total_bytes > limits.max_cas_total_bytes
+                    if objects.len() > gc_scan_max_objects(limits)
+                        || total_bytes > gc_scan_max_bytes(limits)
                     {
                         return Err(MtcError::new(
                             ErrorCode::ResourceLimit,
-                            "CAS exceeds MAX_CAS_OBJECTS or MAX_CAS_TOTAL_BYTES during GC",
+                            "CAS exceeds hard GC scan ceiling (4x MAX_CAS_OBJECTS / MAX_CAS_TOTAL_BYTES)",
                         ));
                     }
                 } else {
@@ -2066,17 +2112,19 @@ pub(crate) fn decode_gc_journal_strict(
     bytes: &[u8],
     limits: &ResourceLimits,
 ) -> Result<GcJournal, MtcError> {
-    if bytes.len() > limits.max_gc_journal_bytes {
+    let max_jbytes = gc_journal_max_bytes(limits);
+    if bytes.len() > max_jbytes {
         return Err(MtcError::new(
             ErrorCode::JournalCorrupt,
-            format!(
-                "gc.journal size {} exceeds cap {}",
-                bytes.len(),
-                limits.max_gc_journal_bytes
-            ),
+            format!("gc.journal size {} exceeds cap {max_jbytes}", bytes.len()),
         ));
     }
-    let parsed = json::parse(bytes, limits).map_err(|e| {
+    let max_entries = gc_scan_max_objects(limits);
+    let journal_json_limits = ResourceLimits {
+        max_json_nodes: limits.max_json_nodes.max(max_entries.saturating_add(16)),
+        ..limits.clone()
+    };
+    let parsed = json::parse(bytes, &journal_json_limits).map_err(|e| {
         MtcError::new(
             ErrorCode::JournalCorrupt,
             format!("invalid journal JSON: {e}"),
@@ -2107,10 +2155,10 @@ pub(crate) fn decode_gc_journal_strict(
         .get("sweep_entries")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| MtcError::new(ErrorCode::JournalCorrupt, "missing sweep_entries"))?;
-    if arr.len() > limits.max_cas_objects {
+    if arr.len() > max_entries {
         return Err(MtcError::new(
             ErrorCode::JournalCorrupt,
-            "journal sweep_entries exceeds MAX_CAS_OBJECTS",
+            "journal sweep_entries exceeds GC scan ceiling",
         ));
     }
     let mut entries = Vec::with_capacity(arr.len());
@@ -2160,7 +2208,7 @@ fn read_and_decode_gc_journal(
     let bytes = match read_file_bounded(
         &mut f,
         fmeta.len(),
-        limits.max_gc_journal_bytes as u64,
+        gc_journal_max_bytes(limits) as u64,
         ErrorCode::JournalCorrupt,
         ErrorCode::JournalCorrupt,
     ) {
@@ -2579,7 +2627,19 @@ pub(crate) fn inspect_lock_file(
     };
     match decode_lock_record_strict(&bytes, limits) {
         Ok(record) => {
-            let liveness = classify_lock_liveness(&record);
+            #[allow(unused_mut)]
+            let mut liveness = classify_lock_liveness(&record);
+            #[cfg(target_os = "linux")]
+            if liveness == LockLiveness::Dead {
+                // Under Linux hidepid=2 mounts, another user's live /proc/<pid>/stat returns
+                // NotFound; only trust Dead when the lock file is owned by the current UID.
+                let same_owner = fs::metadata("/proc/self")
+                    .ok()
+                    .is_some_and(|m| m.uid() == fmeta.uid());
+                if !same_owner {
+                    liveness = LockLiveness::Unknown;
+                }
+            }
             Ok(LockFileState::Valid {
                 record,
                 liveness,
@@ -2682,7 +2742,11 @@ fn format_reclaim_breaker_busy_error(state: &LockFileState) -> MtcError {
     }
 }
 
-fn check_no_blocking_gc_for_writer(canon: &Path, limits: &ResourceLimits) -> Result<(), MtcError> {
+fn check_no_blocking_gc_for_writer(
+    canon: &Path,
+    limits: &ResourceLimits,
+    allow_pending_journal: bool,
+) -> Result<(), MtcError> {
     match inspect_lock_file(canon, &["journal", "gc.lock"], limits)? {
         LockFileState::Absent => {}
         LockFileState::Valid {
@@ -2734,12 +2798,14 @@ fn check_no_blocking_gc_for_writer(canon: &Path, limits: &ResourceLimits) -> Res
         other => return Err(format_reclaim_breaker_busy_error(&other)),
     }
 
-    let journal_path = canon.join("journal").join("gc.journal");
-    if check_regular_exists_no_symlink(&journal_path)? {
-        return Err(MtcError::new(
-            ErrorCode::JournalCorrupt,
-            "CAS has an unrecovered journal/gc.journal; run 'merkle-task-cas gc --cas <dir> --recover-journal' before writing",
-        ));
+    if !allow_pending_journal {
+        let journal_path = canon.join("journal").join("gc.journal");
+        if check_regular_exists_no_symlink(&journal_path)? {
+            return Err(MtcError::new(
+                ErrorCode::JournalCorrupt,
+                "CAS has an unrecovered journal/gc.journal; run 'merkle-task-cas gc --cas <dir> --recover-journal' before writing",
+            ));
+        }
     }
     Ok(())
 }

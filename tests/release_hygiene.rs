@@ -568,11 +568,21 @@ fn license_and_package_metadata_hygiene() {
             section = trimmed;
             continue;
         }
-        if (section == "[dependencies]" || section == "[dev-dependencies]")
+        if (section == "[dependencies]"
+            || section == "[dev-dependencies]"
+            || section == "[build-dependencies]")
             && !trimmed.is_empty()
             && !trimmed.starts_with('#')
         {
             panic!("external dependency forbidden in {section}: {trimmed}");
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some((lhs, _)) = trimmed.split_once('=') {
+                let key = lhs.trim().trim_matches('"').trim_matches('\'');
+                if (section == "[package]" && key == "build") || key == "package.build" {
+                    panic!("Cargo.toml build script key is forbidden: {trimmed}");
+                }
+            }
         }
         if section == "[features]" && trimmed == "mutants = []" {
             mutants_line = Some(idx);
@@ -596,6 +606,17 @@ fn license_and_package_metadata_hygiene() {
         !root.join(".github").exists(),
         ".github directory must not exist"
     );
+    assert!(
+        !root.join("build.rs").exists(),
+        "root build.rs build script is forbidden"
+    );
+    for (rel, _) in collect_shipped_files(&root) {
+        let base = rel.rsplit('/').next().unwrap_or(&rel);
+        assert_ne!(
+            base, "build.rs",
+            "build.rs build script is forbidden at any depth: {rel}"
+        );
+    }
 }
 
 #[test]

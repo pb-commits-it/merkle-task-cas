@@ -4,7 +4,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::error::{ErrorCode, MtcError};
 use crate::gc::{
@@ -158,24 +158,61 @@ impl CasVerifyReport {
     }
 }
 
-/// Local content-addressed storage (`MTC1`) with O(1) running budget counters, crash-safe
-/// `VERSION` initialization, dedicated `sandboxes/` directory, and mandatory
-/// verify-on-read.
+#[derive(Debug, Default)]
+struct CasBudgetState {
+    loaded: bool,
+    generation: u64,
+    object_count: usize,
+    total_bytes: u64,
+}
+
+/// RAII budget reservation for an in-flight CAS write (`+1` object, `+bytes`).
+///
+/// Released automatically on `Drop` unless `commit()` is called after `hard_link` succeeds, so
+/// concurrent worker threads sharing a `CasStore` can never push the store past `MAX_CAS_OBJECTS`
+/// or `MAX_CAS_TOTAL_BYTES`.
+struct BudgetReservation<'a> {
+    store: &'a CasStore,
+    generation: u64,
+    bytes: u64,
+    committed: bool,
+}
+
+impl BudgetReservation<'_> {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for BudgetReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = match self.store.budget.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if st.generation == self.generation {
+                st.object_count = st.object_count.saturating_sub(1);
+                st.total_bytes = st.total_bytes.saturating_sub(self.bytes);
+            }
+        }
+    }
+}
+
+/// Local content-addressed storage (`MTC1`) with O(1) running budget counters, atomic pre-stage
+/// budget reservation, crash-safe `VERSION` initialization, dedicated `sandboxes/` directory, and
+/// mandatory verify-on-read.
 #[derive(Debug)]
 pub struct CasStore {
     root: PathBuf,
-    counters_loaded: AtomicBool,
-    object_count: AtomicUsize,
-    total_bytes: AtomicU64,
+    budget: Mutex<CasBudgetState>,
 }
 
 impl CasStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            counters_loaded: AtomicBool::new(false),
-            object_count: AtomicUsize::new(0),
-            total_bytes: AtomicU64::new(0),
+            budget: Mutex::new(CasBudgetState::default()),
         }
     }
 
@@ -190,9 +227,14 @@ impl CasStore {
     /// Invalidates cached O(1) object-count and total-byte counters so the next write rescans disk
     /// (invoked after GC reclamation).
     pub fn invalidate_counters(&self) {
-        self.counters_loaded.store(false, Ordering::Release);
-        self.object_count.store(0, Ordering::Relaxed);
-        self.total_bytes.store(0, Ordering::Relaxed);
+        let mut st = match self.budget.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        st.loaded = false;
+        st.generation = st.generation.wrapping_add(1);
+        st.object_count = 0;
+        st.total_bytes = 0;
     }
 
     pub(crate) fn writer<'a>(&'a self, lease: &'a CasWriterLease) -> CasWriterHandle<'a> {
@@ -261,15 +303,22 @@ impl CasStore {
     /// Ensures the CAS directory is crash-safely initialized and `VERSION == b"MTC1\n"`,
     /// returning the canonicalized CAS root path and priming the O(1) running budget counters.
     pub fn ensure_initialized(&self, limits: &ResourceLimits) -> Result<PathBuf, MtcError> {
-        let canon = match self.check_version_readonly()? {
-            CasState::Initialized(c) => {
-                self.ensure_layout_dirs(&c)?;
-                c
-            }
-            CasState::Uninitialized => self.initialize_crash_safe()?,
-        };
+        let canon = self.ensure_initialized_layout_only()?;
         self.load_counters_if_needed(&canon, limits)?;
         Ok(canon)
+    }
+
+    /// Ensures the CAS directory is crash-safely initialized and `VERSION == b"MTC1\n"` without
+    /// enforcing write-path object or byte caps (used by GC and pin removal so an over-cap store
+    /// can always be locked, inspected, and reclaimed back under budget).
+    pub(crate) fn ensure_initialized_layout_only(&self) -> Result<PathBuf, MtcError> {
+        match self.check_version_readonly()? {
+            CasState::Initialized(c) => {
+                self.ensure_layout_dirs(&c)?;
+                Ok(c)
+            }
+            CasState::Uninitialized => self.initialize_crash_safe(),
+        }
     }
 
     /// Returns `<cas_canon>/sandboxes` (dedicated sandbox directory separate from `tmp/`).
@@ -442,30 +491,11 @@ impl CasStore {
         canon: &Path,
         limits: &ResourceLimits,
     ) -> Result<(), MtcError> {
-        if self.counters_loaded.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mut count = 0usize;
-        let mut bytes = 0u64;
-        for base in [&["objects", "sha256"][..], &["actions", "sha256"][..]] {
-            let dir = canon.join(base[0]).join(base[1]);
-            if dir.exists() {
-                scan_cas_totals(&dir, &mut count, &mut bytes)?;
-            }
-        }
-        if count > limits.max_cas_objects || bytes > limits.max_cas_total_bytes {
-            return Err(MtcError::new(
-                ErrorCode::ResourceLimit,
-                format!(
-                    "existing CAS size ({count} objects, {bytes} bytes) exceeds limits ({} objects, {} bytes)",
-                    limits.max_cas_objects, limits.max_cas_total_bytes
-                ),
-            ));
-        }
-        self.object_count.store(count, Ordering::Relaxed);
-        self.total_bytes.store(bytes, Ordering::Relaxed);
-        self.counters_loaded.store(true, Ordering::Release);
-        Ok(())
+        let mut st = match self.budget.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        load_counters_locked(&mut st, canon, limits)
     }
 
     /// Checks whether a `.receipt` file exists for `action_digest` (without reading/trusting it).
@@ -887,7 +917,7 @@ impl CasStore {
             return Ok(PutStatus::Existed);
         }
 
-        self.check_budget_before_put(expected_len, limits)?;
+        let reservation = self.reserve_budget_for_put(canon, expected_len, limits)?;
 
         let tmp_path = self.stage_path(canon, &hex);
         let guard = TempFileGuard::new(tmp_path.clone());
@@ -916,7 +946,7 @@ impl CasStore {
             ErrorCode::Io,
             Some(&mut dst),
         )?;
-        if computed != digest {
+        if computed != digest || actual_len != expected_len {
             return Err(MtcError::new(
                 ErrorCode::Io,
                 "output blob bytes changed while committing to CAS",
@@ -934,11 +964,12 @@ impl CasStore {
             Ok(()) => {
                 guard.remove_now();
                 fsync_dir_best_effort(&shard_dir);
-                self.record_inserted(actual_len);
+                reservation.commit();
                 Ok(PutStatus::Inserted)
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 guard.remove_now();
+                drop(reservation);
                 let _ = self.stream_blob_verified::<std::io::Sink>(canon, digest, limits, None)?;
                 Ok(PutStatus::Existed)
             }
@@ -984,7 +1015,7 @@ impl CasStore {
             return Ok(PutStatus::Existed);
         }
 
-        self.check_budget_before_put(expected_len, limits)?;
+        let reservation = self.reserve_budget_for_put(canon, expected_len, limits)?;
         let tmp_path = self.stage_path(canon, &hex);
         let guard = TempFileGuard::new(tmp_path.clone());
         let mut dst = OpenOptions::new()
@@ -1023,11 +1054,12 @@ impl CasStore {
             Ok(()) => {
                 guard.remove_now();
                 fsync_dir_best_effort(&shard_dir);
-                self.record_inserted(actual_len);
+                reservation.commit();
                 Ok(PutStatus::Inserted)
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 guard.remove_now();
+                drop(reservation);
                 let _ = self.stream_blob_verified::<std::io::Sink>(canon, digest, limits, None)?;
                 Ok(PutStatus::Existed)
             }
@@ -1170,7 +1202,7 @@ impl CasStore {
     where
         F: FnOnce() -> Result<(), MtcError>,
     {
-        self.check_budget_before_put(bytes.len() as u64, limits)?;
+        let reservation = self.reserve_budget_for_put(canon, bytes.len() as u64, limits)?;
         let tmp_path = self.stage_path(canon, hex);
         let guard = TempFileGuard::new(tmp_path.clone());
 
@@ -1202,11 +1234,12 @@ impl CasStore {
             Ok(()) => {
                 guard.remove_now();
                 fsync_dir_best_effort(shard_dir);
-                self.record_inserted(bytes.len() as u64);
+                reservation.commit();
                 Ok(PutStatus::Inserted)
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 guard.remove_now();
+                drop(reservation);
                 verify_existing()?;
                 Ok(PutStatus::Existed)
             }
@@ -1246,14 +1279,29 @@ impl CasStore {
         Ok(d2)
     }
 
-    fn check_budget_before_put(
+    fn reserve_budget_for_put(
         &self,
+        canon: &Path,
         new_bytes: u64,
         limits: &ResourceLimits,
-    ) -> Result<(), MtcError> {
-        let cur_objs = self.object_count.load(Ordering::Relaxed);
-        let cur_bytes = self.total_bytes.load(Ordering::Relaxed);
-        if cur_objs.saturating_add(1) > limits.max_cas_objects {
+    ) -> Result<BudgetReservation<'_>, MtcError> {
+        let mut st = match self.budget.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !st.loaded {
+            load_counters_locked(&mut st, canon, limits)?;
+        }
+        let next_objs = st.object_count.checked_add(1).ok_or_else(|| {
+            MtcError::new(
+                ErrorCode::ResourceLimit,
+                format!(
+                    "CAS object count would exceed MAX_CAS_OBJECTS ({})",
+                    limits.max_cas_objects
+                ),
+            )
+        })?;
+        if next_objs > limits.max_cas_objects {
             return Err(MtcError::new(
                 ErrorCode::ResourceLimit,
                 format!(
@@ -1262,7 +1310,16 @@ impl CasStore {
                 ),
             ));
         }
-        if cur_bytes.saturating_add(new_bytes) > limits.max_cas_total_bytes {
+        let next_bytes = st.total_bytes.checked_add(new_bytes).ok_or_else(|| {
+            MtcError::new(
+                ErrorCode::ResourceLimit,
+                format!(
+                    "CAS total bytes would exceed MAX_CAS_TOTAL_BYTES ({})",
+                    limits.max_cas_total_bytes
+                ),
+            )
+        })?;
+        if next_bytes > limits.max_cas_total_bytes {
             return Err(MtcError::new(
                 ErrorCode::ResourceLimit,
                 format!(
@@ -1271,13 +1328,55 @@ impl CasStore {
                 ),
             ));
         }
-        Ok(())
+        st.object_count = next_objs;
+        st.total_bytes = next_bytes;
+        Ok(BudgetReservation {
+            store: self,
+            generation: st.generation,
+            bytes: new_bytes,
+            committed: false,
+        })
     }
+}
 
-    fn record_inserted(&self, len: u64) {
-        self.object_count.fetch_add(1, Ordering::Relaxed);
-        self.total_bytes.fetch_add(len, Ordering::Relaxed);
+fn load_counters_locked(
+    st: &mut CasBudgetState,
+    canon: &Path,
+    limits: &ResourceLimits,
+) -> Result<(), MtcError> {
+    if !st.loaded {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for base in [&["objects", "sha256"][..], &["actions", "sha256"][..]] {
+            let dir = canon.join(base[0]).join(base[1]);
+            if dir.exists() {
+                scan_cas_totals(&dir, &mut count, &mut bytes)?;
+            }
+        }
+        if count > limits.max_cas_objects || bytes > limits.max_cas_total_bytes {
+            return Err(MtcError::new(
+                ErrorCode::ResourceLimit,
+                format!(
+                    "existing CAS size ({count} objects, {bytes} bytes) exceeds limits ({} objects, {} bytes); run gc to reclaim space",
+                    limits.max_cas_objects, limits.max_cas_total_bytes
+                ),
+            ));
+        }
+        st.object_count = count;
+        st.total_bytes = bytes;
+        st.loaded = true;
+    } else if st.object_count > limits.max_cas_objects
+        || st.total_bytes > limits.max_cas_total_bytes
+    {
+        return Err(MtcError::new(
+            ErrorCode::ResourceLimit,
+            format!(
+                "existing CAS size ({} objects, {} bytes) exceeds limits ({} objects, {} bytes); run gc to reclaim space",
+                st.object_count, st.total_bytes, limits.max_cas_objects, limits.max_cas_total_bytes
+            ),
+        ));
     }
+    Ok(())
 }
 
 /// Full end-to-end CAS verifier: enforces `VERSION == b"MTC1\n"`, walks `objects/sha256/` and
@@ -1476,10 +1575,12 @@ fn verify_cas_inner(
             };
             total_objects = total_objects.saturating_add(1);
             total_bytes = total_bytes.saturating_add(meta.len());
-            if total_objects > limits.max_cas_objects || total_bytes > limits.max_cas_total_bytes {
+            if total_objects > gc::gc_scan_max_objects(limits)
+                || total_bytes > gc::gc_scan_max_bytes(limits)
+            {
                 return Err(MtcError::new(
                     ErrorCode::ResourceLimit,
-                    "CAS exceeds MAX_CAS_OBJECTS or MAX_CAS_TOTAL_BYTES during verify-cas",
+                    "CAS exceeds hard verification scan ceiling (4x MAX_CAS_OBJECTS / MAX_CAS_TOTAL_BYTES)",
                 ));
             }
             let rel_str = path
@@ -1552,10 +1653,12 @@ fn verify_cas_inner(
             };
             total_objects = total_objects.saturating_add(1);
             total_bytes = total_bytes.saturating_add(meta.len());
-            if total_objects > limits.max_cas_objects || total_bytes > limits.max_cas_total_bytes {
+            if total_objects > gc::gc_scan_max_objects(limits)
+                || total_bytes > gc::gc_scan_max_bytes(limits)
+            {
                 return Err(MtcError::new(
                     ErrorCode::ResourceLimit,
-                    "CAS exceeds MAX_CAS_OBJECTS or MAX_CAS_TOTAL_BYTES during verify-cas",
+                    "CAS exceeds hard verification scan ceiling (4x MAX_CAS_OBJECTS / MAX_CAS_TOTAL_BYTES)",
                 ));
             }
             let rel_str = path
@@ -2060,6 +2163,18 @@ fn verify_cas_inner(
         &mut corrupt,
     )?;
 
+    // Report stores above the write caps (up to the 4x scan ceiling) as a finding rather than
+    // refusing verification, so operators can inspect integrity and reclaim space with gc.
+    if total_objects > limits.max_cas_objects || total_bytes > limits.max_cas_total_bytes {
+        corrupt.insert(CorruptEntry::new(
+            "cas",
+            format!(
+                "CAS exceeds write caps ({total_objects} objects, {total_bytes} bytes; caps {} objects, {} bytes); run gc to reclaim space",
+                limits.max_cas_objects, limits.max_cas_total_bytes
+            ),
+        ));
+    }
+
     // Post-walk GC concurrency guard: fail closed with ERR_CAS_LOCKED if GC ran or became active.
     check_gc_interference(canon, epoch_before, limits)?;
 
@@ -2285,7 +2400,7 @@ fn inspect_journal_for_verify(
             match read_file_bounded(
                 &mut f,
                 fmeta.len(),
-                limits.max_gc_journal_bytes as u64,
+                gc::gc_journal_max_bytes(limits) as u64,
                 ErrorCode::JournalCorrupt,
                 ErrorCode::JournalCorrupt,
             ) {

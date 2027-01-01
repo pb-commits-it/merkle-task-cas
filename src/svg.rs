@@ -325,7 +325,9 @@ pub fn render_dag_svg(
 }
 
 /// Atomically writes a rendered SVG plate via `O_EXCL` sibling temp + `sync_all` + `rename`,
-/// refusing symlinks along parent directories and at the target path.
+/// refusing a symlink at the immediate parent directory or target path (and walking newly created
+/// parent segments without following symlinks; existing higher ancestors are canonicalized before
+/// rename).
 pub fn write_svg_atomic(out_path: &Path, svg: &str) -> Result<(), MtcError> {
     write_output_file_atomic(out_path, svg.as_bytes(), "svg")
 }

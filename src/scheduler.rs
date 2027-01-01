@@ -997,7 +997,8 @@ fn parse_trace_digest(map: &BTreeMap<String, JsonValue>, key: &str) -> Result<Di
 }
 
 /// Atomically writes a trace file via `O_EXCL` sibling temp + `sync_all` + `rename`, refusing
-/// symlinks along parent directories and at the target path.
+/// a symlink at the immediate parent directory or target path (and walking newly created parent
+/// segments without following symlinks; existing higher ancestors are canonicalized before rename).
 pub fn write_trace_atomic(out_path: &Path, trace: &ReplayTrace) -> Result<(), MtcError> {
     let payload = encode_trace_json(trace);
     write_output_file_atomic(out_path, &payload, "trace")

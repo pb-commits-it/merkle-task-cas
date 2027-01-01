@@ -701,3 +701,223 @@ fn sarif_2_1_0_structural_validity_single_pass_rfc3986_encoding_and_cli_exit_sem
     assert_eq!(get_str(&sym_err, "schema"), "mtc.error.v1");
     assert_eq!(get_str(&sym_err, "code"), "ERR_SYMLINK_FORBIDDEN");
 }
+
+#[test]
+fn full_store_pack_rejects_dangling_tree_blob_and_leaves_no_output() {
+    let limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-pack-dangling-ws");
+    write_file(ws.path(), "src/in.txt", b"deep-blob-payload\n");
+    write_file(ws.path(), "src/side.txt", b"side-blob-payload\n");
+    let manifest = parse_manifest(&deep_nested_manifest(), &limits).unwrap();
+
+    let cas_dir = temp_dir("mtc-pack-dangling-cas");
+    let cas = CasStore::open(cas_dir.path());
+    run_dag(
+        ws.path(),
+        &cas,
+        &manifest,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: limits.clone(),
+        },
+    )
+    .unwrap();
+    assert!(verify_cas(&cas, &limits).unwrap().is_ok());
+
+    // Delete the blob referenced by a valid tree.
+    let blob_digest = merkle_task_cas::merkle::hash_blob_bytes(b"deep-blob-payload\n");
+    let blob_hex = blob_digest.to_hex();
+    let blob_path = cas_dir
+        .path()
+        .join("objects/sha256")
+        .join(&blob_hex[0..2])
+        .join(&blob_hex[2..4])
+        .join(format!("{blob_hex}.blob"));
+    assert!(blob_path.exists());
+    fs::remove_file(&blob_path).unwrap();
+
+    assert!(
+        !verify_cas(&cas, &limits).unwrap().is_ok(),
+        "store with deleted referenced blob must fail verify_cas"
+    );
+
+    let out_dir = temp_dir("mtc-pack-dangling-out");
+    let out_lib = out_dir.path().join("damaged_lib.mtcp");
+    let err = pack_cas(
+        &cas,
+        &out_lib,
+        PackOptions {
+            pin_name: None,
+            action_roots: Vec::new(),
+            limits: limits.clone(),
+        },
+    )
+    .expect_err("full-store pack must reject tree referencing missing blob");
+    assert_eq!(err.code, ErrorCode::CasCorrupt);
+    assert!(!out_lib.exists(), "failed pack must not create output file");
+
+    // Also verify CLI exits 1 with ERR_CAS_CORRUPT and leaves no output or temp files.
+    let out_cli = out_dir.path().join("damaged_cli.mtcp");
+    let res = run_cli(&[
+        "pack",
+        "--cas",
+        cas_dir.path().to_str().unwrap(),
+        "--out",
+        out_cli.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(res.status.code(), Some(1));
+    assert_eq!(
+        get_str(&parse_json_bytes(&res.stderr), "code"),
+        "ERR_CAS_CORRUPT"
+    );
+    assert!(
+        !out_cli.exists(),
+        "failed CLI pack must not leave output file"
+    );
+    assert_eq!(
+        fs::read_dir(out_dir.path()).unwrap().count(),
+        0,
+        "failed pack must not leave sibling temp files"
+    );
+
+    // Also test file-entry-referencing-.tree type confusion on an otherwise intact store.
+    let cas_tc_dir = temp_dir("mtc-pack-typeconf-cas");
+    let cas_tc = CasStore::open(cas_tc_dir.path());
+    run_dag(
+        ws.path(),
+        &cas_tc,
+        &manifest,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: limits.clone(),
+        },
+    )
+    .unwrap();
+    let canon_tc = cas_tc.ensure_initialized(&limits).unwrap();
+    // Create an empty child tree and a bogus tree whose RegularFile entry points at that .tree digest.
+    let empty_tree_bytes = merkle_task_cas::merkle::encode_tree_entries(&[], &limits).unwrap();
+    let empty_tree_digest = Sha256::digest(&empty_tree_bytes);
+    cas_tc
+        .put_tree(&canon_tc, empty_tree_digest, &empty_tree_bytes, &limits)
+        .unwrap();
+    let bogus_tree_bytes = merkle_task_cas::merkle::encode_tree_entries(
+        &[merkle_task_cas::merkle::TreeEntry {
+            name: "confused.txt".to_owned(),
+            mode_tag: merkle_task_cas::merkle::ModeTag::RegularFile,
+            child_digest: empty_tree_digest,
+        }],
+        &limits,
+    )
+    .unwrap();
+    let bogus_tree_digest = Sha256::digest(&bogus_tree_bytes);
+    cas_tc
+        .put_tree(&canon_tc, bogus_tree_digest, &bogus_tree_bytes, &limits)
+        .unwrap();
+    let out_tc = out_dir.path().join("typeconf.mtcp");
+    let err_tc = pack_cas(
+        &cas_tc,
+        &out_tc,
+        PackOptions {
+            pin_name: None,
+            action_roots: Vec::new(),
+            limits,
+        },
+    )
+    .expect_err("full-store pack must reject file entry pointing to .tree digest");
+    assert_eq!(err_tc.code, ErrorCode::CasCorrupt);
+    assert!(
+        !out_tc.exists(),
+        "failed type-confusion pack must not create output file"
+    );
+}
+
+#[test]
+fn human_verify_cas_and_errors_escape_terminal_control_sequences() {
+    let limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-ctrl-esc-ws");
+    write_file(ws.path(), "src/in.txt", b"ok\n");
+    write_file(ws.path(), "src/side.txt", b"side\n");
+    let manifest = parse_manifest(&deep_nested_manifest(), &limits).unwrap();
+
+    let cas_dir = temp_dir("mtc-ctrl-esc-cas");
+    let cas = CasStore::open(cas_dir.path());
+    run_dag(
+        ws.path(),
+        &cas,
+        &manifest,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits,
+        },
+    )
+    .unwrap();
+
+    // Plant a CAS root entry whose name contains ANSI CSI clear-screen, OSC title + BEL, and newline.
+    let evil_name = "bad\x1b[2J\x1b]0;pwned\x07\nforged_line";
+    fs::write(cas_dir.path().join(evil_name), b"x").unwrap();
+
+    let out = run_cli(&["verify-cas", "--cas", cas_dir.path().to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let stdout_s = String::from_utf8(out.stdout.clone()).expect("UTF-8 stdout");
+    let stderr_s = String::from_utf8(out.stderr.clone()).expect("UTF-8 stderr");
+
+    assert!(stdout_s.starts_with("status=corrupt "));
+    assert!(
+        !stdout_s
+            .bytes()
+            .any(|b| b == 0x1b || b == 0x07 || b == 0x0d),
+        "human verify-cas stdout must not emit raw ESC/BEL/CR: {stdout_s:?}"
+    );
+    assert!(
+        stdout_s.contains("\\x1B") && stdout_s.contains("\\x07") && stdout_s.contains("\\x0A"),
+        "human verify-cas stdout must escape control bytes visibly: {stdout_s:?}"
+    );
+    for line in stdout_s.lines() {
+        assert!(
+            line.starts_with("status=") || line.starts_with("corrupt "),
+            "embedded newline must not forge an extra output line: {line:?}"
+        );
+    }
+
+    assert!(stderr_s.starts_with("error[ERR_CAS_CORRUPT]: "));
+    assert!(
+        !stderr_s
+            .bytes()
+            .any(|b| b == 0x1b || b == 0x07 || b == 0x0d),
+        "human stderr must not emit raw ESC/BEL/CR: {stderr_s:?}"
+    );
+    assert_eq!(
+        stderr_s.lines().count(),
+        1,
+        "human stderr error must stay on a single line: {stderr_s:?}"
+    );
+
+    // Also verify emit_error escapes control sequences embedded in symlink paths.
+    let sym_parent = temp_dir("mtc-ctrl-sym");
+    let evil_link = sym_parent.path().join("link\x1b[31m\x07\nforged_err");
+    symlink(cas_dir.path(), &evil_link).unwrap();
+    let sym_out = run_cli(&["verify-cas", "--cas", evil_link.to_str().unwrap()]);
+    assert_eq!(sym_out.status.code(), Some(2));
+    let sym_err_s = String::from_utf8(sym_out.stderr).expect("UTF-8 stderr");
+    assert!(sym_err_s.starts_with("error[ERR_SYMLINK_FORBIDDEN]: "));
+    assert!(
+        !sym_err_s
+            .bytes()
+            .any(|b| b == 0x1b || b == 0x07 || b == 0x0d),
+        "emit_error must escape ESC/BEL/CR in error details: {sym_err_s:?}"
+    );
+    assert!(
+        sym_err_s.contains("\\x1B") && sym_err_s.contains("\\x07") && sym_err_s.contains("\\x0A"),
+        "emit_error must escape control bytes visibly: {sym_err_s:?}"
+    );
+    assert_eq!(
+        sym_err_s.lines().count(),
+        1,
+        "emit_error must never allow embedded newlines to forge lines: {sym_err_s:?}"
+    );
+}

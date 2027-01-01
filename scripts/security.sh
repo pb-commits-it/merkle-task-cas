@@ -86,10 +86,16 @@ if [ "$strict_tree" = "1" ]; then
 fi
 
 echo "==> [2/5] Supply-chain metadata checks"
+if [ -e "$ROOT_DIR/build.rs" ] || [ -L "$ROOT_DIR/build.rs" ]; then
+  echo 'FAIL: root build.rs build script is forbidden' >&2
+  exit 1
+fi
 grep -Fq -e 'MIT License' "$ROOT_DIR/LICENSE"
 grep -Fq -e 'Permission is hereby granted, free of charge' "$ROOT_DIR/LICENSE"
 grep -Fq -e 'license = "MIT"' "$ROOT_DIR/Cargo.toml"
 grep -Fq -e 'publish = false' "$ROOT_DIR/Cargo.toml"
+no_match "package.build in Cargo.toml" -E -n -e '^[[:space:]]*["'\'']?(package\.)?build["'\'']?[[:space:]]*=' -- "$ROOT_DIR/Cargo.toml"
+no_match "build-dependencies in Cargo.toml" -E -n -e '^[[:space:]]*\[[^]]*build-dependencies' -- "$ROOT_DIR/Cargo.toml"
 pkg_count=$(grep -c -F -e '[[package]]' "$ROOT_DIR/Cargo.lock")
 if [ "$pkg_count" -ne 1 ]; then
   echo "FAIL: Cargo.lock must contain exactly 1 package, found $pkg_count" >&2

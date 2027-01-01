@@ -187,8 +187,10 @@ pub fn pack_cas(
             collect_full_cas_for_pack(cas, &canon, &opts.limits)?
         };
 
-    // Compute exact bottom-up tree heights for deterministic (height, digest) topological order.
-    let ordered_trees = compute_bottom_up_tree_order(cas, &canon, &tree_digests, &opts.limits)?;
+    // Compute exact bottom-up tree heights for deterministic (height, digest) topological order
+    // while verifying every file entry resolves to a packed .blob (and never a .tree).
+    let ordered_trees =
+        compute_bottom_up_tree_order(cas, &canon, &tree_digests, &blob_digests, &opts.limits)?;
 
     let total_entries = blob_digests
         .len()
@@ -207,7 +209,7 @@ pub fn pack_cas(
         ));
     }
 
-    // Prepare atomic sibling temp file at out_path (refusing symlink target or symlink parents).
+    // Prepare atomic sibling temp file at out_path (refusing a symlink at the immediate parent or target path).
     let (parent_canon, target) = prepare_pack_output_target(out_path)?;
     let pid = std::process::id();
     let seq = next_temp_seq();
@@ -261,6 +263,43 @@ pub fn pack_cas(
         .sync_all()
         .map_err(|e| MtcError::new(ErrorCode::Io, format!("pack sync_all failed: {e}")))?;
     drop(out_file);
+
+    // Re-verify the finished staged archive with Pass 1 before renaming so pack_cas never
+    // publishes an archive that unpack_cas would reject.
+    {
+        let (mut staged_file, staged_len) = open_pack_file_safe(&tmp_path, &opts.limits)?;
+        let verify_summary = run_pack_pass(
+            &mut staged_file,
+            staged_len,
+            PassMode::VerifyOnly {
+                dest_canon: None,
+                overwrite_pins: false,
+            },
+            &opts.limits,
+            false,
+        )
+        .map_err(|e| {
+            if e.code == ErrorCode::PackCorrupt {
+                MtcError::cas_corrupt(
+                    "cas",
+                    format!(
+                        "source CAS failed MTCP1 archive integrity check: {}",
+                        e.detail
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
+        if verify_summary.archive_sha256 != archive_sha256
+            || verify_summary.archive_bytes != archive_bytes
+        {
+            return Err(MtcError::cas_corrupt(
+                "cas",
+                "staged MTCP1 archive verification mismatch before publish",
+            ));
+        }
+    }
 
     // Re-verify no concurrent GC ran while we packed.
     check_pack_source_unlocked(&canon, &opts.limits)?;
@@ -1500,12 +1539,14 @@ fn collect_full_cas_for_pack(
 }
 
 /// Computes exact bottom-up height for every tree in `tree_digests` (`0` for leaf-only trees,
-/// `1 + max(height(child_tree))` for directory trees), rejecting missing child trees, cycles,
-/// and depths `>= max_path_depth`, and returns trees sorted strictly ascending by `(height, digest)`.
+/// `1 + max(height(child_tree))` for directory trees), rejecting missing child trees, missing
+/// referenced blobs, tree/blob type confusion, cycles, and depths `>= max_path_depth`, and returns
+/// trees sorted strictly ascending by `(height, digest)`.
 fn compute_bottom_up_tree_order(
     cas: &CasStore,
     canon: &Path,
     tree_digests: &BTreeSet<Digest>,
+    blob_digests: &BTreeSet<Digest>,
     limits: &ResourceLimits,
 ) -> Result<Vec<(usize, Digest)>, MtcError> {
     let mut children: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
@@ -1513,17 +1554,50 @@ fn compute_bottom_up_tree_order(
         let entries: Vec<TreeEntry> = cas.get_tree_verified(canon, td, limits)?;
         let mut dir_kids = Vec::new();
         for e in entries {
-            if e.mode_tag == ModeTag::Directory {
-                if !tree_digests.contains(&e.child_digest) {
-                    return Err(MtcError::cas_corrupt(
-                        format!("tree:{}", td.to_hex()),
-                        format!(
-                            "tree references missing child tree {} during pack",
-                            e.child_digest.to_hex()
-                        ),
-                    ));
+            match e.mode_tag {
+                ModeTag::Directory => {
+                    if blob_digests.contains(&e.child_digest) {
+                        return Err(MtcError::cas_corrupt(
+                            format!("tree:{}", td.to_hex()),
+                            format!(
+                                "directory entry {:?} references a .blob object {} during pack",
+                                e.name,
+                                e.child_digest.to_hex()
+                            ),
+                        ));
+                    }
+                    if !tree_digests.contains(&e.child_digest) {
+                        return Err(MtcError::cas_corrupt(
+                            format!("tree:{}", td.to_hex()),
+                            format!(
+                                "tree references missing child tree {} during pack",
+                                e.child_digest.to_hex()
+                            ),
+                        ));
+                    }
+                    dir_kids.push(e.child_digest);
                 }
-                dir_kids.push(e.child_digest);
+                ModeTag::RegularFile | ModeTag::ExecutableFile => {
+                    if tree_digests.contains(&e.child_digest) {
+                        return Err(MtcError::cas_corrupt(
+                            format!("tree:{}", td.to_hex()),
+                            format!(
+                                "file entry {:?} references a .tree object {} during pack",
+                                e.name,
+                                e.child_digest.to_hex()
+                            ),
+                        ));
+                    }
+                    if !blob_digests.contains(&e.child_digest) {
+                        return Err(MtcError::cas_corrupt(
+                            format!("tree:{}", td.to_hex()),
+                            format!(
+                                "tree references missing blob {} during pack",
+                                e.child_digest.to_hex()
+                            ),
+                        ));
+                    }
+                }
             }
         }
         children.insert(td, dir_kids);

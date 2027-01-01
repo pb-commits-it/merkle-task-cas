@@ -681,3 +681,162 @@ fn cli_run_trace_out_and_diff_with_cas_root_cause_explanation() {
         20
     );
 }
+
+fn count_cas_files_and_bytes(cas_root: &std::path::Path) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for sub in ["objects/sha256", "actions/sha256"] {
+        let base = cas_root.join(sub);
+        if !base.exists() {
+            continue;
+        }
+        let mut stack = vec![base];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let meta = fs::symlink_metadata(entry.path()).unwrap();
+                if meta.file_type().is_dir() {
+                    stack.push(entry.path());
+                } else if meta.file_type().is_file() {
+                    count += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn build_independent_copy_manifest(n: usize) -> Vec<u8> {
+    let mut tasks = Vec::new();
+    for i in 0..n {
+        let mut t = BTreeMap::new();
+        t.insert("id".to_owned(), JsonValue::String(format!("task_{i:02}")));
+        t.insert("deps".to_owned(), JsonValue::Array(Vec::new()));
+        t.insert(
+            "inputs".to_owned(),
+            JsonValue::Array(vec![JsonValue::String(format!("src/f_{i:02}.txt"))]),
+        );
+        t.insert(
+            "outputs".to_owned(),
+            JsonValue::Array(vec![JsonValue::String(format!("out/f_{i:02}.txt"))]),
+        );
+        t.insert("env".to_owned(), JsonValue::Object(BTreeMap::new()));
+        t.insert(
+            "argv".to_owned(),
+            JsonValue::Array(vec![
+                JsonValue::String("builtin:copy".to_owned()),
+                JsonValue::String("--in".to_owned()),
+                JsonValue::String(format!("src/f_{i:02}.txt")),
+                JsonValue::String("--out".to_owned()),
+                JsonValue::String(format!("out/f_{i:02}.txt")),
+            ]),
+        );
+        tasks.push(JsonValue::Object(t));
+    }
+    let mut root = BTreeMap::new();
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.manifest.v1".to_owned()),
+    );
+    root.insert("tasks".to_owned(), JsonValue::Array(tasks));
+    json::to_canonical_line(&JsonValue::Object(root)).into_bytes()
+}
+
+#[test]
+fn parallel_budget_reservation_never_exceeds_cas_caps() {
+    // 1. Object count cap under repeated parallel --jobs 8 and --jobs 2 runs.
+    let manifest_bytes = build_independent_copy_manifest(8);
+    let manifest = parse_manifest(&manifest_bytes, &ResourceLimits::default()).unwrap();
+
+    let obj_cap = 17usize;
+    let obj_limits = ResourceLimits {
+        max_cas_objects: obj_cap,
+        ..ResourceLimits::default()
+    };
+
+    for (jobs, rounds) in [(8usize, 24usize), (2usize, 12usize)] {
+        for round in 0..rounds {
+            let ws = temp_dir(&format!("mtc-cap-obj-ws-{jobs}-{round}"));
+            let cas_dir = temp_dir(&format!("mtc-cap-obj-cas-{jobs}-{round}"));
+            for i in 0..8usize {
+                write_file(
+                    ws.path(),
+                    &format!("src/f_{i:02}.txt"),
+                    format!("unique-payload-round-{round}-task-{i:02}\n").as_bytes(),
+                );
+            }
+            let cas = CasStore::open(cas_dir.path());
+            let err = run_dag_parallel(
+                ws.path(),
+                &cas,
+                &manifest,
+                ParallelRunOptions {
+                    base: RunOptions {
+                        no_cache: false,
+                        cas_only: false,
+                        limits: obj_limits.clone(),
+                    },
+                    jobs,
+                    verify_input_stability: false,
+                },
+            )
+            .expect_err("parallel run exceeding max_cas_objects must fail");
+            assert_eq!(err.code, ErrorCode::ResourceLimit);
+
+            let (objs, _) = count_cas_files_and_bytes(cas_dir.path());
+            assert!(
+                objs <= obj_cap,
+                "jobs={jobs} round={round}: on-disk CAS objects ({objs}) exceeded cap ({obj_cap})"
+            );
+            let vrep = verify_cas(&cas, &obj_limits).expect("verify_cas on capped store");
+            assert!(vrep.is_ok(), "capped store must remain intact: {vrep:?}");
+            assert_eq!(vrep.tmp_leftovers, 0, "no staged temp files may leak");
+        }
+    }
+
+    // 2. Total bytes cap under repeated parallel --jobs 8 runs.
+    let byte_cap = 3_500u64;
+    let byte_limits = ResourceLimits {
+        max_cas_total_bytes: byte_cap,
+        ..ResourceLimits::default()
+    };
+    for round in 0..12usize {
+        let ws = temp_dir(&format!("mtc-cap-bytes-ws-{round}"));
+        let cas_dir = temp_dir(&format!("mtc-cap-bytes-cas-{round}"));
+        for i in 0..8usize {
+            let mut payload = vec![b'a' + (i as u8); 1_024];
+            payload[0] = (round as u8).wrapping_add(b'0');
+            write_file(ws.path(), &format!("src/f_{i:02}.txt"), &payload);
+        }
+        let cas = CasStore::open(cas_dir.path());
+        let err = run_dag_parallel(
+            ws.path(),
+            &cas,
+            &manifest,
+            ParallelRunOptions {
+                base: RunOptions {
+                    no_cache: false,
+                    cas_only: false,
+                    limits: byte_limits.clone(),
+                },
+                jobs: 8,
+                verify_input_stability: false,
+            },
+        )
+        .expect_err("parallel run exceeding max_cas_total_bytes must fail");
+        assert_eq!(err.code, ErrorCode::ResourceLimit);
+
+        let (_, bytes) = count_cas_files_and_bytes(cas_dir.path());
+        assert!(
+            bytes <= byte_cap,
+            "round={round}: on-disk CAS bytes ({bytes}) exceeded cap ({byte_cap})"
+        );
+        let vrep = verify_cas(&cas, &byte_limits).expect("verify_cas on byte-capped store");
+        assert!(
+            vrep.is_ok(),
+            "byte-capped store must remain intact: {vrep:?}"
+        );
+        assert_eq!(vrep.tmp_leftovers, 0);
+    }
+}

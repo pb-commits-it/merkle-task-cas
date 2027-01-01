@@ -608,11 +608,45 @@ fn write_stdout_checked<W: Write>(stdout: &mut W, bytes: &[u8]) -> Result<(), Mt
         .map_err(|e| MtcError::new(ErrorCode::Io, format!("stdout write failed: {e}")))
 }
 
+/// Escapes terminal control characters (ASCII 0x00..=0x1F including ESC and newlines, 0x7F DEL,
+/// 8-bit 0x80..=0x9F control characters, and Unicode bidi/line-separator controls) so untrusted
+/// filenames or diagnostic details cannot inject ANSI escapes or forge output lines in human mode.
+fn sanitize_human_terminal_text(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        let is_bidi_or_sep = matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        );
+        if code <= 0x1F || code == 0x7F {
+            let _ = write!(out, "\\x{code:02X}");
+        } else if (0x80..=0x9F).contains(&code) || is_bidi_or_sep {
+            let _ = write!(out, "\\u{{{code:04X}}}");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn emit_error<W: Write>(err: &MtcError, as_json: bool, stderr: &mut W) {
     let payload = if as_json {
         format_error_json(err)
     } else {
-        format!("error[{}]: {}\n", err.code, err.detail)
+        format!(
+            "error[{}]: {}\n",
+            err.code,
+            sanitize_human_terminal_text(&err.detail)
+        )
     };
     // Best-effort stderr write; never panic if stderr is closed or /dev/full.
     let _ = stderr.write_all(payload.as_bytes());
@@ -2129,7 +2163,12 @@ fn format_verify_cas_human(report: &CasVerifyReport) -> String {
         report.corrupt.len()
     );
     for c in &report.corrupt {
-        let _ = writeln!(out, "corrupt {}: {}", c.object, c.reason);
+        let _ = writeln!(
+            out,
+            "corrupt {}: {}",
+            sanitize_human_terminal_text(&c.object),
+            sanitize_human_terminal_text(&c.reason)
+        );
     }
     out
 }
@@ -2192,7 +2231,13 @@ fn format_audit_human(verdicts: &[(String, AuditVerdict)]) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     for (tid, v) in verdicts {
-        let _ = writeln!(out, "{:<24} {} ({})", v.as_str(), tid, v.detail());
+        let _ = writeln!(
+            out,
+            "{:<24} {} ({})",
+            v.as_str(),
+            tid,
+            sanitize_human_terminal_text(&v.detail())
+        );
     }
     out
 }

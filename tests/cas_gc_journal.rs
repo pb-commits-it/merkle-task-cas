@@ -1139,3 +1139,381 @@ fn torn_journal_damaged_pin_unlisted_receipt_recovery_and_mutant_blob_order() {
         );
     }
 }
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let meta = fs::symlink_metadata(entry.path()).unwrap();
+        let target = dst.join(entry.file_name());
+        if meta.file_type().is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else if meta.file_type().is_file() {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn plant_valid_unreferenced_blob(cas_root: &Path, payload: &[u8]) {
+    let digest = merkle_task_cas::merkle::hash_blob_bytes(payload);
+    let hex = digest.to_hex();
+    let dir = cas_root
+        .join("objects")
+        .join("sha256")
+        .join(&hex[0..2])
+        .join(&hex[2..4]);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{hex}.blob")), payload).unwrap();
+}
+
+#[test]
+fn overcap_cas_recovered_by_gc_and_reported_by_verify_cas() {
+    let limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-overcap-ws");
+    write_file(ws.path(), "src/keep.txt", b"pinned-keep-payload\n");
+    write_file(ws.path(), "src/extra.txt", b"post-gc-payload\n");
+    let man_keep = parse_manifest(
+        &single_copy_manifest("src/keep.txt", "out/keep.txt"),
+        &limits,
+    )
+    .unwrap();
+    let man_extra = parse_manifest(
+        &single_copy_manifest("src/extra.txt", "out/extra.txt"),
+        &limits,
+    )
+    .unwrap();
+
+    let cas_dir = temp_dir("mtc-overcap-cas");
+    let cas = CasStore::open(cas_dir.path());
+    run_dag(
+        ws.path(),
+        &cas,
+        &man_keep,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: limits.clone(),
+        },
+    )
+    .unwrap();
+    pin_manifest_receipts(&cas, ws.path(), &man_keep, "keep", &limits).unwrap();
+
+    // Plant 18 valid unreferenced blobs (120 bytes each -> 2,160 extra bytes) pushing the store
+    // past both max_cas_objects=12 and max_cas_total_bytes=1_500 while staying within the 4x scan ceiling.
+    for i in 0..18usize {
+        let mut payload = vec![b'x'; 120];
+        let tag = format!("unreferenced-blob-{i:02}:");
+        payload[..tag.len()].copy_from_slice(tag.as_bytes());
+        plant_valid_unreferenced_blob(cas_dir.path(), &payload);
+    }
+
+    let tight_limits = ResourceLimits {
+        max_cas_objects: 12,
+        max_cas_total_bytes: 1_500,
+        ..ResourceLimits::default()
+    };
+
+    // Clone before GC so we can also test --recover-journal on an over-cap store.
+    let cas_rec_dir = temp_dir("mtc-overcap-rec-cas");
+    copy_dir_recursive(cas_dir.path(), cas_rec_dir.path());
+
+    // 1. Write path refuses over-cap store with ERR_RESOURCE_LIMIT.
+    let cas_tight = CasStore::open(cas_dir.path());
+    let run_err = run_dag(
+        ws.path(),
+        &cas_tight,
+        &man_extra,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: tight_limits.clone(),
+        },
+    )
+    .expect_err("write path must refuse over-cap store");
+    assert_eq!(run_err.code, ErrorCode::ResourceLimit);
+
+    // 2. verify_cas reports over-cap store as a finding rather than refusing verification.
+    let vrep_over = verify_cas(&cas_tight, &tight_limits).expect("verify_cas over-cap store");
+    assert!(!vrep_over.is_ok(), "over-cap store must report a finding");
+    assert_eq!(
+        vrep_over.corrupt.len(),
+        1,
+        "expected only the over-cap finding, got: {:?}",
+        vrep_over.corrupt
+    );
+    assert!(
+        vrep_over
+            .corrupt
+            .iter()
+            .any(|c| c.object == "cas" && c.reason.contains("exceeds write caps")),
+        "expected over-cap finding, got: {:?}",
+        vrep_over.corrupt
+    );
+
+    // 3. gc --dry-run succeeds read-only on over-cap store.
+    let dry = gc_cas(
+        &cas_tight,
+        GcOptions {
+            dry_run: true,
+            limits: tight_limits.clone(),
+            ..GcOptions::default()
+        },
+    )
+    .expect("gc --dry-run must succeed on over-cap store");
+    assert!(dry.dry_run);
+    assert_eq!(dry.reclaimed_blobs, 18);
+    assert!(dry.remaining_objects <= tight_limits.max_cas_objects);
+
+    // 4. Real gc succeeds on over-cap store, capturing gc.journal bytes for recovery test below.
+    let mut captured_journal: Option<Vec<u8>> = None;
+    let gc_rep = gc_cas_with_observer(
+        &cas_tight,
+        GcOptions {
+            limits: tight_limits.clone(),
+            ..GcOptions::default()
+        },
+        |ev| {
+            if matches!(ev, GcEvent::JournalCommitted) {
+                captured_journal =
+                    Some(fs::read(cas_dir.path().join("journal/gc.journal")).unwrap());
+            }
+        },
+    )
+    .expect("gc must reclaim over-cap store back under budget");
+    assert_eq!(gc_rep.reclaimed_blobs, 18);
+    assert!(gc_rep.remaining_objects <= tight_limits.max_cas_objects);
+    assert!(gc_rep.remaining_bytes <= tight_limits.max_cas_total_bytes);
+
+    // 5. After GC, verify_cas is clean and normal writes succeed again!
+    let vrep_after = verify_cas(&cas_tight, &tight_limits).expect("verify_cas after GC");
+    assert!(
+        vrep_after.is_ok(),
+        "store should be clean after GC: {vrep_after:?}"
+    );
+    run_dag(
+        ws.path(),
+        &cas_tight,
+        &man_extra,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: tight_limits.clone(),
+        },
+    )
+    .expect("run must succeed once GC reclaims store under cap");
+
+    // 6. gc --recover-journal also succeeds on an over-cap store with pending gc.journal.
+    let journal_bytes = captured_journal.expect("journal bytes captured");
+    fs::create_dir_all(cas_rec_dir.path().join("journal")).unwrap();
+    fs::write(
+        cas_rec_dir.path().join("journal/gc.journal"),
+        &journal_bytes,
+    )
+    .unwrap();
+    let cas_rec = CasStore::open(cas_rec_dir.path());
+    let rec_rep = gc_cas(
+        &cas_rec,
+        GcOptions {
+            recover_journal: true,
+            limits: tight_limits.clone(),
+            ..GcOptions::default()
+        },
+    )
+    .expect("gc --recover-journal must succeed on over-cap store");
+    assert!(rec_rep.recovered_journal);
+    assert_eq!(rec_rep.reclaimed_blobs, 18);
+    assert!(verify_cas(&cas_rec, &tight_limits).unwrap().is_ok());
+
+    // 7. Stores exceeding the hard 4x scan ceiling still fail closed with ERR_RESOURCE_LIMIT.
+    let tiny_limits = ResourceLimits {
+        max_cas_objects: 2,
+        ..ResourceLimits::default()
+    };
+    let cas_hard_dir = temp_dir("mtc-overcap-hard-cas");
+    copy_dir_recursive(cas_dir.path(), cas_hard_dir.path());
+    for i in 0..10usize {
+        plant_valid_unreferenced_blob(
+            cas_hard_dir.path(),
+            format!("beyond-4x-ceiling-{i:02}").as_bytes(),
+        );
+    }
+    let cas_hard = CasStore::open(cas_hard_dir.path());
+    assert_eq!(
+        verify_cas(&cas_hard, &tiny_limits).unwrap_err().code,
+        ErrorCode::ResourceLimit
+    );
+    assert_eq!(
+        gc_cas(
+            &cas_hard,
+            GcOptions {
+                limits: tiny_limits,
+                ..GcOptions::default()
+            }
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ResourceLimit
+    );
+}
+
+#[test]
+fn pin_remove_succeeds_during_pending_gc_journal_for_damaged_root_recovery() {
+    let limits = ResourceLimits::default();
+    let ws = temp_dir("mtc-pinrem-journal-ws");
+    write_file(ws.path(), "src/keep.txt", b"pinned-blob-to-corrupt\n");
+    write_file(ws.path(), "src/unpinned.txt", b"unpinned-garbage-blob\n");
+    let man_keep = parse_manifest(
+        &single_copy_manifest("src/keep.txt", "out/keep.txt"),
+        &limits,
+    )
+    .unwrap();
+    let man_unp = parse_manifest(
+        &single_copy_manifest("src/unpinned.txt", "out/unpinned.txt"),
+        &limits,
+    )
+    .unwrap();
+
+    let cas_src_dir = temp_dir("mtc-pinrem-src-cas");
+    let cas_src = CasStore::open(cas_src_dir.path());
+    run_dag(
+        ws.path(),
+        &cas_src,
+        &man_keep,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: limits.clone(),
+        },
+    )
+    .unwrap();
+    run_dag(
+        ws.path(),
+        &cas_src,
+        &man_unp,
+        RunOptions {
+            no_cache: false,
+            cas_only: true,
+            limits: limits.clone(),
+        },
+    )
+    .unwrap();
+    pin_manifest_receipts(&cas_src, ws.path(), &man_keep, "damaged_pin", &limits).unwrap();
+
+    // Snapshot store before GC, then capture a real committed gc.journal.
+    let cas_crash_dir = temp_dir("mtc-pinrem-crash-cas");
+    copy_dir_recursive(cas_src_dir.path(), cas_crash_dir.path());
+
+    let mut journal_bytes: Option<Vec<u8>> = None;
+    gc_cas_with_observer(
+        &cas_src,
+        GcOptions {
+            limits: limits.clone(),
+            ..GcOptions::default()
+        },
+        |ev| {
+            if matches!(ev, GcEvent::JournalCommitted) {
+                journal_bytes =
+                    Some(fs::read(cas_src_dir.path().join("journal/gc.journal")).unwrap());
+            }
+        },
+    )
+    .unwrap();
+    let journal_bytes = journal_bytes.expect("captured gc.journal");
+    fs::create_dir_all(cas_crash_dir.path().join("journal")).unwrap();
+    fs::write(
+        cas_crash_dir.path().join("journal/gc.journal"),
+        &journal_bytes,
+    )
+    .unwrap();
+
+    // Corrupt the pinned blob inside the crashed store.
+    let keep_digest = merkle_task_cas::merkle::hash_blob_bytes(b"pinned-blob-to-corrupt\n");
+    let keep_hex = keep_digest.to_hex();
+    let keep_blob_path = cas_crash_dir
+        .path()
+        .join("objects/sha256")
+        .join(&keep_hex[0..2])
+        .join(&keep_hex[2..4])
+        .join(format!("{keep_hex}.blob"));
+    let mut raw = fs::read(&keep_blob_path).unwrap();
+    raw[0] ^= 0x01;
+    fs::write(&keep_blob_path, &raw).unwrap();
+
+    let cas_crash = CasStore::open(cas_crash_dir.path());
+
+    // 1. gc --recover-journal fails closed with ERR_CAS_CORRUPT due to damaged pinned blob.
+    let err_rec = gc_cas(
+        &cas_crash,
+        GcOptions {
+            recover_journal: true,
+            limits: limits.clone(),
+            ..GcOptions::default()
+        },
+    )
+    .expect_err("recover-journal must fail while damaged root is pinned");
+    assert_eq!(err_rec.code, ErrorCode::CasCorrupt);
+
+    // 2. Normal writers still fail closed with ERR_JOURNAL_CORRUPT.
+    let err_run = run_dag(
+        ws.path(),
+        &cas_crash,
+        &man_unp,
+        RunOptions {
+            no_cache: true,
+            cas_only: true,
+            limits: limits.clone(),
+        },
+    )
+    .expect_err("run must refuse pending gc.journal");
+    assert_eq!(err_run.code, ErrorCode::JournalCorrupt);
+
+    // 3. While an active gc.lock is held, pin --remove still fails closed with ERR_CAS_LOCKED.
+    {
+        let (_gc_lock, _) = CasGcLock::acquire(&cas_crash, false, false, &limits).unwrap();
+        let err_locked = pin_remove(&cas_crash, "damaged_pin", &limits)
+            .expect_err("pin_remove must respect active gc.lock");
+        assert_eq!(err_locked.code, ErrorCode::CasLocked);
+    }
+
+    // 4. With no gc.lock held, pin --remove succeeds cleanly even though gc.journal is pending!
+    let cli_rem = run_cli(&[
+        "pin",
+        "--cas",
+        cas_crash_dir.path().to_str().unwrap(),
+        "--name",
+        "damaged_pin",
+        "--remove",
+        "--json",
+    ]);
+    assert_eq!(
+        cli_rem.status.code(),
+        Some(0),
+        "pin --remove must succeed with pending gc.journal; stderr={}",
+        String::from_utf8_lossy(&cli_rem.stderr)
+    );
+    assert!(pin_list(&cas_crash, &limits).unwrap().is_empty());
+
+    // 5. Now gc --recover-journal succeeds cleanly!
+    let rec = gc_cas(
+        &cas_crash,
+        GcOptions {
+            recover_journal: true,
+            limits: limits.clone(),
+            ..GcOptions::default()
+        },
+    )
+    .expect("gc --recover-journal must succeed after unpinning damaged root");
+    assert!(rec.recovered_journal);
+    assert!(!cas_crash_dir.path().join("journal/gc.journal").exists());
+
+    // 6. A subsequent gc sweeps the now-unpinned damaged objects and leaves verify-cas clean.
+    gc_cas(
+        &cas_crash,
+        GcOptions {
+            limits: limits.clone(),
+            ..GcOptions::default()
+        },
+    )
+    .expect("follow-up gc must sweep unpinned damaged objects");
+    assert!(verify_cas(&cas_crash, &limits).unwrap().is_ok());
+}

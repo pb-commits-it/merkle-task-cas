@@ -5,7 +5,7 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 ## Architecture
 
 - `src/sha256.rs` — Pure-stdlib streaming FIPS 180-4 SHA-256 and `Digest([u8; 32])`.
-- `src/error.rs` — Stable CLI `ExitCode` (0–3), 46 `ERR_*` `ErrorCode` variants with 1:1 exit-code mapping, and structured `MtcError`.
+- `src/error.rs` — Stable CLI `ExitCode` (0–3), 47 `ERR_*` `ErrorCode` variants with 1:1 exit-code mapping, and structured `MtcError`.
 - `src/fingerprint.rs` — Canonical `MTC1:fingerprint\0` action-key fingerprinting, opt-in mid-run external workspace-drift detection (`--verify-inputs`), canonical decoded-action diffing, and read-only `explain_task`.
 - `src/gc.rs` — Named reachability pin-sets (`mtc.pin.v1`), pure-stdlib Dekker shared-writer-lease / exclusive-GC-lock protocol with serialized stale-lock reclaim (`gc.lock.reclaim`) and cross-namespace/host fail-closed `Unknown` liveness, crash-safe WAL journal (`mtc.gc-journal.v1`), and Kahn-layered mark-and-sweep CAS garbage collection.
 - `src/limits.rs` — Compile-time default resource caps (`MAX_*`) and runtime-configurable `ResourceLimits`.
@@ -13,6 +13,8 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 - `src/path.rs` — Printable-ASCII `RelPath` validator (`0x20..=0x7E`), `.git`/`.hg` reservation, `--cas` exclusion, per-target `O_NOFOLLOW | O_NONBLOCK` safe open with startup `ELOOP` kernel self-test, and private `0o700` `create_dir` RAII sandboxes.
 - `src/scheduler.rs` — Bounded-concurrency parallel DAG scheduler (`--jobs`), deterministic replay traces (`mtc.trace.v1`), overflow-safe critical-path DP profiler (`profile`), and root-cause trace diff (`diff`).
 - `src/merkle.rs` — Prefix-free binary wire codecs for `MTC1:blob\0`, `MTC1:tree\0`, `MTC1:action\0`, `MTC1:receipt\0`, `MTC1:fingerprint\0`, `MTC1:argv\0`, and `MTC1:env\0` with strict canonical decoding and `2 MiB` `MAX_ACTION_BYTES` write/read consistency.
+- `src/pack.rs` — Bounded-memory streaming `MTCP1` binary archive exporter (`pack`) with bottom-up `(height, digest)` tree ordering and 2-pass verified atomic importer (`unpack`; fixed 64 KiB blob buffer + single metadata object <= 2 MiB + per-object digest/tree-aggregate tables bounded by `MAX_CAS_OBJECTS + MAX_PINS`).
+- `src/sarif.rs` — Pure-stdlib canonical SARIF 2.1.0 formatter (`verify-cas --format sarif`) with 7 unique rules (`MTC-CAS-001`..`MTC-CAS-007`) and single-pass RFC 3986 percent-encoding of artifact URIs.
 - `src/manifest.rs` — Ordered 10-rule `mtc.manifest.v1` static validator with ASCII case-fold disjointness (including directory-prefix case-folding) and static `--out` binding.
 - `src/dag.rs` — Deterministic Kahn lexicographical min-heap scheduler and iterative ascending `(node, next_neighbor_idx)` canonical cycle witness extractor.
 - `src/cas.rs` — Local CAS with crash-safe concurrent `VERSION` (`MTC1\n`) initialization, dedicated `sandboxes/` directory, children-before-parents atomic `O_EXCL` + `sync_all` + `hard_link` commits, O(1) running budget counters, mandatory verify-on-read with bounded DAG-tree walk, and concurrent-safe `verify-cas`.
@@ -156,7 +158,9 @@ merkle-task-cas profile        --workspace <dir> --manifest <file> [--cas <dir>]
 merkle-task-cas diff           --base <trace.json> --target <trace.json> [--cas <dir>] [--json]
 merkle-task-cas pin            --cas <dir> (--list | --name <pin> (--remove | --action <64hex>... | --workspace <dir> --manifest <file>)) [--json]
 merkle-task-cas gc             --cas <dir> [--dry-run] [--recover-journal] [--break-stale-lock] [--keep-action <64hex>...] [--json]
-merkle-task-cas verify-cas     --cas <dir> [--json]
+merkle-task-cas pack           --cas <dir> --out <file> [--pin <name>] [--action <64hex>...] [--json]
+merkle-task-cas unpack         --in <file> [--cas <dir>] [--verify-only] [--overwrite-pins] [--json]
+merkle-task-cas verify-cas     --cas <dir> [--format human|json|sarif] [--json]
 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]
 ```
 
@@ -184,7 +188,7 @@ Every `ERR_*` error code maps 1:1 to a stable exit code (`src/error.rs`):
 | Exit Code | Meaning | Representative Error Codes |
 |---|---|---|
 | `0` | Success | — |
-| `1` | Domain, CAS integrity, or hermeticity failure | `ERR_CAS_CORRUPT`, `ERR_UNDECLARED_INPUT`, `ERR_NONDETERMINISTIC_ACTION`, `ERR_INPUT_NOT_FOUND`, `ERR_MISSING_ENV`, `ERR_ACTION_FAILED`, `ERR_MISSING_OUTPUT`, `ERR_UNDECLARED_OUTPUT`, `ERR_INPUT_MODIFIED_DURING_RUN`, `ERR_PIN_NOT_FOUND`, `ERR_JOURNAL_CORRUPT` |
+| `1` | Domain, CAS integrity, or hermeticity failure | `ERR_CAS_CORRUPT`, `ERR_UNDECLARED_INPUT`, `ERR_NONDETERMINISTIC_ACTION`, `ERR_INPUT_NOT_FOUND`, `ERR_MISSING_ENV`, `ERR_ACTION_FAILED`, `ERR_MISSING_OUTPUT`, `ERR_UNDECLARED_OUTPUT`, `ERR_INPUT_MODIFIED_DURING_RUN`, `ERR_PIN_NOT_FOUND`, `ERR_JOURNAL_CORRUPT`, `ERR_PACK_CORRUPT` |
 | `2` | CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap | `ERR_CLI_USAGE`, `ERR_UNKNOWN_TASK`, `ERR_INVALID_PIN_NAME`, `ERR_JSON_*`, `ERR_UNKNOWN_ACTION`, `ERR_TASK_CYCLE`, `ERR_RESERVED_PATH`, `ERR_PATH_IN_CAS`, `ERR_PATH_CONFLICT`, `ERR_CAS_VERSION_MISMATCH`, `ERR_SYMLINK_FORBIDDEN`, `ERR_RESOURCE_LIMIT` |
 | `3` | OS I/O, CAS lock contention, or atomic CAS persistence error | `ERR_IO`, `ERR_CAS_WRITE_FAILED`, `ERR_CAS_LOCKED` |
 
@@ -200,7 +204,9 @@ Canonical JSON schemas:
 | `mtc.diff.v1` | `diff --json` (stdout) | `schema`, `unchanged`, `changed`, `added`, `removed`, `tasks[]` (`task_id`, `kind`, `base_*`, `target_*`, `action_changes[]`) |
 | `mtc.pin.v1` | `pin --json` (stdout) and `<cas>/pins/<name>.pin` | `schema`, `name`, `action_digests[]`, `pin_sha256` (or `pins[]` / `removed`) |
 | `mtc.gc.v1` | `gc --json` (stdout) | `schema`, `status`, `dry_run`, `recovered_journal`, `recovered_torn_journal`, `reclaimed_stale_lock`, `pinned_roots`, `reachable_objects`, `reclaimed_*`, `remaining_*` |
-| `mtc.verify-cas.v1` | `verify-cas --json` (stdout) | `schema`, `status`, `blobs`, `trees`, `actions`, `receipts`, `total_bytes`, `tmp_leftovers`, `pending_gc_journal`, `stale_gc_lock`, `corrupt[]` (`object`, `reason`) |
+| `mtc.pack.v1` | `pack --json` (stdout) | `schema`, `status`, `entries`, `blobs`, `trees`, `actions`, `receipts`, `pins`, `archive_bytes`, `archive_sha256` |
+| `mtc.unpack.v1` | `unpack --json` (stdout) | `schema`, `status`, `verify_only`, `entries`, `inserted`, `existed`, `archive_bytes`, `archive_sha256` |
+| `mtc.verify-cas.v1` / SARIF 2.1.0 | `verify-cas --format json\|sarif` (stdout) | `mtc.verify-cas.v1` (`schema`, `status`, counts, `pending_gc_journal`, `stale_gc_lock`, `corrupt[]`) or SARIF 2.1.0 (`$schema`, `version`, `runs[]`, `MTC-CAS-001`..`MTC-CAS-007`) |
 | `mtc.audit.v1` | `audit-hermetic --json` (stdout) | `schema`, `status`, `error_code`, `order`, `tasks[]` (`task_id`, `verdict`, `error_code`, `pass1_code`, `detail`) |
 | `mtc.error.v1` | Any failing `--json` command (stderr) | `schema`, `code`, `exit_code`, `detail` (plus optional `cycle`, `object`, `pass1_code`) |
 | `mtc.receipt.v1` | On-disk `<cas>/actions/sha256/<h[0..2]>/<h[2..4]>/<64hex>.receipt` | `schema`, `action_digest`, `output_tree_digest`, `exit_code`, `output_file_count`, `output_total_bytes`, `receipt_sha256` |
@@ -260,7 +266,7 @@ Default resource caps (`src/limits.rs`):
 | `MAX_VERSION_FILE_BYTES` | `64` B |
 | `MAX_PINS` / `MAX_PIN_ACTIONS` / `MAX_PIN_BYTES` | `1_024` / `8_192` / `1 MiB` |
 | `MAX_GC_JOURNAL_BYTES` / `MAX_LOCK_FILE_BYTES` | `16 MiB` / `1 KiB` |
-| `MAX_PARALLEL_JOBS` / `MAX_TRACE_BYTES` | `64` / `16 MiB` |
+| `MAX_PARALLEL_JOBS` / `MAX_TRACE_BYTES` / `MAX_PACK_BYTES` | `64` / `16 MiB` / `576 MiB` |
 
 ## Verification
 

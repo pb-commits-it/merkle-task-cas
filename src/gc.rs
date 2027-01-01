@@ -616,6 +616,81 @@ pub fn pin_set_actions(
     Ok(record)
 }
 
+/// Writes an already-verified canonical `PinRecord` while the caller holds an active
+/// `CasWriterLease` (used by streaming `unpack_cas`).
+pub(crate) fn write_pin_under_lease(
+    lease: &CasWriterLease,
+    record: &PinRecord,
+    overwrite: bool,
+    limits: &ResourceLimits,
+) -> Result<crate::cas::PutStatus, MtcError> {
+    let canon = lease.canon_root();
+    if !is_valid_pin_name(&record.name) {
+        return Err(MtcError::new(
+            ErrorCode::InvalidPinName,
+            format!("invalid pin name {:?}", record.name),
+        ));
+    }
+    let pins_dir = ensure_parent_dirs_no_symlink(canon, &["pins"], 0o755)?;
+    let existing = list_pin_filenames(&pins_dir)?;
+    let folded = record.name.to_ascii_lowercase();
+    let mut exists_exact = false;
+    for ex in &existing {
+        if ex == &record.name {
+            exists_exact = true;
+        } else if ex.to_ascii_lowercase() == folded {
+            return Err(MtcError::new(
+                ErrorCode::InvalidPinName,
+                format!(
+                    "pin name {:?} collides case-insensitively with existing pin {ex:?}",
+                    record.name
+                ),
+            ));
+        }
+    }
+    if exists_exact {
+        let fname = format!("{}.pin", record.name);
+        let (mut f, fmeta) =
+            open_regular_components_checked(canon, &["pins", &fname], ErrorCode::CasCorrupt)?;
+        let raw = read_file_bounded(
+            &mut f,
+            fmeta.len(),
+            limits.max_pin_bytes as u64,
+            ErrorCode::CasCorrupt,
+            ErrorCode::CasCorrupt,
+        )?;
+        let cur = decode_pin_strict(&record.name, &raw, limits)?;
+        if cur.pin_sha256 == record.pin_sha256 {
+            return Ok(crate::cas::PutStatus::Existed);
+        }
+        if !overwrite {
+            return Err(MtcError::new(
+                ErrorCode::PackCorrupt,
+                format!(
+                    "pin conflict (pack archive is intact): destination CAS already contains pin {:?} with differing digest {} (archive has {}); pass --overwrite-pins to replace",
+                    record.name,
+                    cur.pin_sha256.to_hex(),
+                    record.pin_sha256.to_hex()
+                ),
+            ));
+        }
+    } else if existing.len() >= limits.max_pins {
+        return Err(MtcError::new(
+            ErrorCode::ResourceLimit,
+            format!("pin count exceeds MAX_PINS ({})", limits.max_pins),
+        ));
+    }
+    let payload = encode_pin_json(record);
+    if payload.len() > limits.max_pin_bytes {
+        return Err(MtcError::new(
+            ErrorCode::ResourceLimit,
+            "pin payload exceeds MAX_PIN_BYTES",
+        ));
+    }
+    write_file_atomic_rename(canon, &pins_dir, &format!("{}.pin", record.name), &payload)?;
+    Ok(crate::cas::PutStatus::Inserted)
+}
+
 /// Pins every task's currently cached receipt for `manifest` + `workspace` under `name`.
 ///
 /// Fails closed with `ERR_CAS_CORRUPT` if any task in `manifest` is not currently a verified cache
@@ -1186,13 +1261,91 @@ fn check_dry_run_lock_and_leases_readonly(canon: &Path, opts: &GcOptions) -> Res
 }
 
 #[derive(Clone, Debug, Default)]
-struct ReachableClosure {
-    root_actions: BTreeSet<Digest>,
-    receipts: BTreeSet<Digest>,
-    actions: BTreeSet<Digest>,
-    trees: BTreeSet<Digest>,
-    blobs: BTreeSet<Digest>,
-    reachable_rel_paths: BTreeSet<String>,
+pub(crate) struct ReachableClosure {
+    pub(crate) root_actions: BTreeSet<Digest>,
+    pub(crate) pins: Vec<PinRecord>,
+    pub(crate) receipts: BTreeSet<Digest>,
+    pub(crate) actions: BTreeSet<Digest>,
+    pub(crate) trees: BTreeSet<Digest>,
+    pub(crate) blobs: BTreeSet<Digest>,
+    pub(crate) reachable_rel_paths: BTreeSet<String>,
+}
+
+pub(crate) fn compute_reachable_closure_for_roots(
+    cas: &CasStore,
+    canon: &Path,
+    pin_name: Option<&str>,
+    action_roots: &[Digest],
+    limits: &ResourceLimits,
+) -> Result<ReachableClosure, MtcError> {
+    if pin_name.is_none() && !action_roots.is_empty() {
+        // Pack only the explicitly requested action roots (do not pull unrelated pins).
+        return compute_reachable_closure_explicit(cas, canon, Vec::new(), action_roots, limits);
+    }
+    compute_reachable_closure_internal(cas, canon, pin_name, action_roots, &[], limits)
+}
+
+fn compute_reachable_closure_explicit(
+    cas: &CasStore,
+    canon: &Path,
+    pins: Vec<PinRecord>,
+    action_roots: &[Digest],
+    limits: &ResourceLimits,
+) -> Result<ReachableClosure, MtcError> {
+    let mut closure = ReachableClosure {
+        pins,
+        ..ReachableClosure::default()
+    };
+    for pin in &closure.pins {
+        for &act in &pin.action_digests {
+            closure.root_actions.insert(act);
+        }
+    }
+    for &act in action_roots {
+        closure.root_actions.insert(act);
+    }
+    let roots: Vec<Digest> = closure.root_actions.iter().copied().collect();
+    for act in roots {
+        mark_action_root(cas, canon, act, limits, &mut closure)?;
+    }
+    Ok(closure)
+}
+
+fn mark_action_root(
+    cas: &CasStore,
+    canon: &Path,
+    act: Digest,
+    limits: &ResourceLimits,
+    closure: &mut ReachableClosure,
+) -> Result<(), MtcError> {
+    let receipt = cas.get_receipt_verified(canon, act, limits)?;
+    let decoded_action = cas.get_action_verified(canon, act, limits)?;
+    closure.receipts.insert(act);
+    closure.actions.insert(act);
+    closure
+        .reachable_rel_paths
+        .insert(sharded_rel_path("actions", act, "receipt"));
+    closure
+        .reachable_rel_paths
+        .insert(sharded_rel_path("objects", act, "action"));
+
+    mark_tree_closure(cas, canon, receipt.output_tree_digest, limits, closure)?;
+
+    if tree_object_exists(canon, decoded_action.input_tree_digest)? {
+        mark_tree_closure(
+            cas,
+            canon,
+            decoded_action.input_tree_digest,
+            limits,
+            closure,
+        )?;
+    }
+    for &dep_tree in decoded_action.dep_output_digests.values() {
+        if tree_object_exists(canon, dep_tree)? {
+            mark_tree_closure(cas, canon, dep_tree, limits, closure)?;
+        }
+    }
+    Ok(())
 }
 
 fn compute_reachable_closure_internal(
@@ -1236,6 +1389,7 @@ fn compute_reachable_closure_internal(
     for &act in extra_keep_actions {
         closure.root_actions.insert(act);
     }
+    closure.pins = pins;
 
     // Combine mandatory roots (pinned + extra_keep) and recovery-preserved unlisted receipts.
     let mut all_roots: BTreeSet<Digest> = closure.root_actions.clone();
@@ -1244,38 +1398,9 @@ fn compute_reachable_closure_internal(
     }
 
     for act in all_roots {
-        let receipt = cas.get_receipt_verified(canon, act, limits)?;
-        let decoded_action = cas.get_action_verified(canon, act, limits)?;
-        closure.receipts.insert(act);
-        closure.actions.insert(act);
-        closure
-            .reachable_rel_paths
-            .insert(sharded_rel_path("actions", act, "receipt"));
-        closure
-            .reachable_rel_paths
-            .insert(sharded_rel_path("objects", act, "action"));
-
-        // Walk mandatory output tree (fail closed if any referenced tree/blob is missing/corrupt).
-        mark_tree_closure(cas, canon, receipt.output_tree_digest, limits, &mut closure)?;
-
-        // Also mark input_tree_digest and dep_output_digests if present as .tree objects in CAS.
-        if tree_object_exists(canon, decoded_action.input_tree_digest)? {
-            mark_tree_closure(
-                cas,
-                canon,
-                decoded_action.input_tree_digest,
-                limits,
-                &mut closure,
-            )?;
-        }
-        for &dep_tree in decoded_action.dep_output_digests.values() {
-            if tree_object_exists(canon, dep_tree)? {
-                mark_tree_closure(cas, canon, dep_tree, limits, &mut closure)?;
-            }
-        }
+        mark_action_root(cas, canon, act, limits, &mut closure)?;
     }
 
-    let _ = (&closure.receipts, &closure.actions);
     Ok(closure)
 }
 
@@ -3014,7 +3139,7 @@ fn write_file_atomic_rename(
     Ok(())
 }
 
-fn check_regular_exists_no_symlink(path: &Path) -> Result<bool, MtcError> {
+pub(crate) fn check_regular_exists_no_symlink(path: &Path) -> Result<bool, MtcError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {

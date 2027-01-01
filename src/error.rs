@@ -31,6 +31,7 @@ pub enum ErrorCode {
     InputModifiedDuringRun,
     PinNotFound,
     JournalCorrupt,
+    PackCorrupt,
 
     // Exit 2: CLI usage, JSON/schema/DAG validation, CAS version mismatch, security refusal, or resource cap
     CliUsage,
@@ -86,6 +87,7 @@ impl ErrorCode {
             Self::InputModifiedDuringRun => "ERR_INPUT_MODIFIED_DURING_RUN",
             Self::PinNotFound => "ERR_PIN_NOT_FOUND",
             Self::JournalCorrupt => "ERR_JOURNAL_CORRUPT",
+            Self::PackCorrupt => "ERR_PACK_CORRUPT",
 
             Self::CliUsage => "ERR_CLI_USAGE",
             Self::UnknownTask => "ERR_UNKNOWN_TASK",
@@ -138,7 +140,8 @@ impl ErrorCode {
             | Self::UndeclaredOutput
             | Self::InputModifiedDuringRun
             | Self::PinNotFound
-            | Self::JournalCorrupt => ExitCode::DomainFailure,
+            | Self::JournalCorrupt
+            | Self::PackCorrupt => ExitCode::DomainFailure,
 
             Self::CliUsage
             | Self::UnknownTask
@@ -190,6 +193,7 @@ impl ErrorCode {
             "ERR_INPUT_MODIFIED_DURING_RUN" => Some(Self::InputModifiedDuringRun),
             "ERR_PIN_NOT_FOUND" => Some(Self::PinNotFound),
             "ERR_JOURNAL_CORRUPT" => Some(Self::JournalCorrupt),
+            "ERR_PACK_CORRUPT" => Some(Self::PackCorrupt),
 
             "ERR_CLI_USAGE" => Some(Self::CliUsage),
             "ERR_UNKNOWN_TASK" => Some(Self::UnknownTask),

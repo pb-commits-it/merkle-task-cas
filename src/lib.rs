@@ -15,7 +15,9 @@ pub mod json;
 pub mod limits;
 pub mod manifest;
 pub mod merkle;
+pub mod pack;
 pub mod path;
+pub mod sarif;
 pub mod scheduler;
 pub mod sha256;
 
@@ -43,7 +45,9 @@ pub use crate::manifest::{
     parse_builtin_argv, parse_manifest, parse_manifest_with_cas,
 };
 pub use crate::merkle::{ModeTag, Receipt, TreeEntry};
+pub use crate::pack::{PackOptions, PackReport, UnpackOptions, UnpackReport, pack_cas, unpack_cas};
 pub use crate::path::RelPath;
+pub use crate::sarif::{classify_corrupt_rule, format_verify_cas_sarif, percent_encode_uri_bytes};
 pub use crate::scheduler::{
     DiffKind, ParallelRunOptions, ProfileReport, ReplayTrace, TaskDiffEntry, TaskProfileEntry,
     TaskTraceEntry, TraceDiffReport, WeightModel, analyze_critical_path, compute_replay_digest,

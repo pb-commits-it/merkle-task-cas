@@ -20,10 +20,12 @@ use crate::json::{self, JsonNumber, JsonValue};
 use crate::limits::ResourceLimits;
 use crate::manifest::{DEFAULT_CAS_REL, parse_manifest_with_cas};
 use crate::merkle::ModeTag;
+use crate::pack::{PackOptions, PackReport, UnpackOptions, UnpackReport, pack_cas, unpack_cas};
 use crate::path::{
     O_NOFOLLOW, O_NONBLOCK, canonicalize_dir, read_file_bounded, resolve_cas_rel_within_workspace,
     verify_open_flags_self_test,
 };
+use crate::sarif::format_verify_cas_sarif;
 use crate::scheduler::{
     ParallelRunOptions, ProfileReport, TraceDiffReport, WeightModel, analyze_critical_path,
     decode_trace_json, diff_traces, run_dag_parallel, write_trace_atomic,
@@ -86,9 +88,23 @@ enum Command {
         keep_actions: Vec<Digest>,
         json: bool,
     },
+    Pack {
+        cas: PathBuf,
+        out: PathBuf,
+        pin: Option<String>,
+        actions: Vec<Digest>,
+        json: bool,
+    },
+    Unpack {
+        input: PathBuf,
+        cas: Option<PathBuf>,
+        verify_only: bool,
+        overwrite_pins: bool,
+        json: bool,
+    },
     VerifyCas {
         cas: PathBuf,
-        json: bool,
+        format: VerifyCasFormat,
     },
     AuditHermetic {
         workspace: PathBuf,
@@ -96,6 +112,13 @@ enum Command {
         cas: Option<PathBuf>,
         json: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyCasFormat {
+    Human,
+    Json,
+    Sarif,
 }
 
 #[derive(Debug)]
@@ -122,7 +145,11 @@ pub fn run_os_args<W1: Write, W2: Write>(
     stdout: &mut W1,
     stderr: &mut W2,
 ) -> u8 {
-    let want_json = args.iter().any(|a| a == OsStr::new("--json"));
+    let want_json = args.iter().any(|a| a == OsStr::new("--json"))
+        || args.windows(2).any(|w| {
+            w[0] == OsStr::new("--format")
+                && (w[1] == OsStr::new("json") || w[1] == OsStr::new("sarif"))
+        });
     let cmd = match parse_cli_args(args) {
         Ok(c) => c,
         Err(e) => {
@@ -392,21 +419,86 @@ pub fn run_os_args<W1: Write, W2: Write>(
                 }
             }
         }
-        Command::VerifyCas { cas, json } => {
+        Command::Pack {
+            cas,
+            out,
+            pin,
+            actions,
+            json,
+        } => {
+            let store = CasStore::new(cas);
+            let opts = PackOptions {
+                pin_name: pin,
+                action_roots: actions,
+                limits: limits.clone(),
+            };
+            match pack_cas(&store, &out, opts) {
+                Ok(report) => {
+                    let output = if json {
+                        format_pack_json(&report)
+                    } else {
+                        format_pack_human(&report)
+                    };
+                    if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
+                        emit_error(&e, json, stderr);
+                        return e.exit_code().as_u8();
+                    }
+                    ExitCode::Success.as_u8()
+                }
+                Err(e) => {
+                    emit_error(&e, json, stderr);
+                    e.exit_code().as_u8()
+                }
+            }
+        }
+        Command::Unpack {
+            input,
+            cas,
+            verify_only,
+            overwrite_pins,
+            json,
+        } => {
+            let store_opt = cas.map(CasStore::new);
+            let opts = UnpackOptions {
+                verify_only,
+                overwrite_pins,
+                limits: limits.clone(),
+            };
+            match unpack_cas(&input, store_opt.as_ref(), opts) {
+                Ok(report) => {
+                    let output = if json {
+                        format_unpack_json(&report)
+                    } else {
+                        format_unpack_human(&report)
+                    };
+                    if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
+                        emit_error(&e, json, stderr);
+                        return e.exit_code().as_u8();
+                    }
+                    ExitCode::Success.as_u8()
+                }
+                Err(e) => {
+                    emit_error(&e, json, stderr);
+                    e.exit_code().as_u8()
+                }
+            }
+        }
+        Command::VerifyCas { cas, format } => {
+            let err_as_json = matches!(format, VerifyCasFormat::Json | VerifyCasFormat::Sarif);
             if let Err(e) = verify_open_flags_self_test() {
-                emit_error(&e, json, stderr);
+                emit_error(&e, err_as_json, stderr);
                 return e.exit_code().as_u8();
             }
             let store = CasStore::new(cas);
             match verify_cas(&store, &limits) {
                 Ok(report) => {
-                    let output = if json {
-                        format_verify_cas_json(&report)
-                    } else {
-                        format_verify_cas_human(&report)
+                    let output = match format {
+                        VerifyCasFormat::Human => format_verify_cas_human(&report),
+                        VerifyCasFormat::Json => format_verify_cas_json(&report),
+                        VerifyCasFormat::Sarif => format_verify_cas_sarif(&report),
                     };
                     if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
-                        emit_error(&e, json, stderr);
+                        emit_error(&e, err_as_json, stderr);
                         return e.exit_code().as_u8();
                     }
                     if report.is_ok() {
@@ -417,12 +509,12 @@ pub fn run_os_args<W1: Write, W2: Write>(
                             Some(c) => MtcError::cas_corrupt(c.object.clone(), c.reason.clone()),
                             None => MtcError::cas_corrupt("cas", "CAS verification failed"),
                         };
-                        emit_error(&err, json, stderr);
+                        emit_error(&err, err_as_json, stderr);
                         ExitCode::DomainFailure.as_u8()
                     }
                 }
                 Err(e) => {
-                    emit_error(&e, json, stderr);
+                    emit_error(&e, err_as_json, stderr);
                     e.exit_code().as_u8()
                 }
             }
@@ -487,7 +579,7 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
     if args.len() < 2 {
         return Err(MtcError::new(
             ErrorCode::CliUsage,
-            "missing subcommand; expected plan | run | explain | profile | diff | pin | gc | verify-cas | audit-hermetic",
+            "missing subcommand; expected plan | run | explain | profile | diff | pin | gc | pack | unpack | verify-cas | audit-hermetic",
         ));
     }
 
@@ -1052,14 +1144,156 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
             })
         }
 
-        "verify-cas" => {
+        "pack" => {
             let mut cas: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut pin: Option<String> = None;
+            let mut actions: Vec<Digest> = Vec::new();
             let mut json = false;
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i] {
                     "--cas" => {
                         set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--out" => {
+                        set_once(&mut out, take_flag_val(rest, &mut i, "--out")?, "--out")?;
+                    }
+                    "--pin" => {
+                        let val = take_str_val(rest, &mut i, "--pin")?;
+                        set_once_str(&mut pin, val, "--pin")?;
+                    }
+                    "--action" => {
+                        let hex = take_str_val(rest, &mut i, "--action")?;
+                        let d = Digest::from_hex_lower(&hex).ok_or_else(|| {
+                            MtcError::new(
+                                ErrorCode::CliUsage,
+                                format!("pack: invalid --action digest {hex:?}"),
+                            )
+                        })?;
+                        actions.push(d);
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(MtcError::new(
+                            ErrorCode::CliUsage,
+                            format!("pack: unexpected argument {other:?}"),
+                        ));
+                    }
+                }
+            }
+            Ok(Command::Pack {
+                cas: cas.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "pack: missing --cas <dir>")
+                })?,
+                out: out.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "pack: missing --out <file>")
+                })?,
+                pin,
+                actions,
+                json,
+            })
+        }
+
+        "unpack" => {
+            let mut input: Option<PathBuf> = None;
+            let mut cas: Option<PathBuf> = None;
+            let mut verify_only = false;
+            let mut overwrite_pins = false;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--in" => {
+                        set_once(&mut input, take_flag_val(rest, &mut i, "--in")?, "--in")?;
+                    }
+                    "--cas" => {
+                        set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--verify-only" => {
+                        verify_only = true;
+                        i += 1;
+                    }
+                    "--overwrite-pins" => {
+                        overwrite_pins = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(MtcError::new(
+                            ErrorCode::CliUsage,
+                            format!("unpack: unexpected argument {other:?}"),
+                        ));
+                    }
+                }
+            }
+            let input_path = input
+                .ok_or_else(|| MtcError::new(ErrorCode::CliUsage, "unpack: missing --in <file>"))?;
+            if verify_only {
+                if cas.is_some() {
+                    return Err(MtcError::new(
+                        ErrorCode::CliUsage,
+                        "unpack: --verify-only cannot be combined with --cas <dir>",
+                    ));
+                }
+                if overwrite_pins {
+                    return Err(MtcError::new(
+                        ErrorCode::CliUsage,
+                        "unpack: --verify-only cannot be combined with --overwrite-pins",
+                    ));
+                }
+            } else if cas.is_none() {
+                return Err(MtcError::new(
+                    ErrorCode::CliUsage,
+                    "unpack: missing --cas <dir> (or pass --verify-only)",
+                ));
+            }
+            Ok(Command::Unpack {
+                input: input_path,
+                cas,
+                verify_only,
+                overwrite_pins,
+                json,
+            })
+        }
+
+        "verify-cas" => {
+            let mut cas: Option<PathBuf> = None;
+            let mut format: Option<VerifyCasFormat> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--cas" => {
+                        set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--format" => {
+                        let raw = take_str_val(rest, &mut i, "--format")?;
+                        if format.is_some() {
+                            return Err(MtcError::new(
+                                ErrorCode::CliUsage,
+                                "duplicate flag --format",
+                            ));
+                        }
+                        format = Some(match raw.as_str() {
+                            "human" => VerifyCasFormat::Human,
+                            "json" => VerifyCasFormat::Json,
+                            "sarif" => VerifyCasFormat::Sarif,
+                            _ => {
+                                return Err(MtcError::new(
+                                    ErrorCode::CliUsage,
+                                    format!(
+                                        "verify-cas: invalid --format {raw:?}; expected human | json | sarif"
+                                    ),
+                                ));
+                            }
+                        });
                     }
                     "--json" => {
                         json = true;
@@ -1073,11 +1307,27 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
                     }
                 }
             }
+            if json
+                && matches!(
+                    format,
+                    Some(VerifyCasFormat::Human | VerifyCasFormat::Sarif)
+                )
+            {
+                return Err(MtcError::new(
+                    ErrorCode::CliUsage,
+                    "verify-cas: --json conflicts with --format human or --format sarif",
+                ));
+            }
+            let eff_format = match (format, json) {
+                (Some(f), _) => f,
+                (None, true) => VerifyCasFormat::Json,
+                (None, false) => VerifyCasFormat::Human,
+            };
             Ok(Command::VerifyCas {
                 cas: cas.ok_or_else(|| {
                     MtcError::new(ErrorCode::CliUsage, "verify-cas: missing --cas <dir>")
                 })?,
-                json,
+                format: eff_format,
             })
         }
 
@@ -2432,6 +2682,108 @@ fn format_diff_human(report: &TraceDiffReport) -> String {
     out
 }
 
+fn format_pack_json(report: &PackReport) -> String {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "actions".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.actions as u64)),
+    );
+    root.insert(
+        "archive_bytes".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.archive_bytes)),
+    );
+    root.insert(
+        "archive_sha256".to_owned(),
+        JsonValue::String(report.archive_sha256.to_hex()),
+    );
+    root.insert(
+        "blobs".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.blobs as u64)),
+    );
+    root.insert(
+        "entries".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.entries as u64)),
+    );
+    root.insert(
+        "pins".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.pins as u64)),
+    );
+    root.insert(
+        "receipts".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.receipts as u64)),
+    );
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.pack.v1".to_owned()),
+    );
+    root.insert("status".to_owned(), JsonValue::String("ok".to_owned()));
+    root.insert(
+        "trees".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.trees as u64)),
+    );
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_pack_human(report: &PackReport) -> String {
+    format!(
+        "entries={} blobs={} trees={} actions={} receipts={} pins={} archive_bytes={} archive_sha256={}\n",
+        report.entries,
+        report.blobs,
+        report.trees,
+        report.actions,
+        report.receipts,
+        report.pins,
+        report.archive_bytes,
+        report.archive_sha256.to_hex(),
+    )
+}
+
+fn format_unpack_json(report: &UnpackReport) -> String {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "archive_bytes".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.archive_bytes)),
+    );
+    root.insert(
+        "archive_sha256".to_owned(),
+        JsonValue::String(report.archive_sha256.to_hex()),
+    );
+    root.insert(
+        "entries".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.entries as u64)),
+    );
+    root.insert(
+        "existed".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.existed as u64)),
+    );
+    root.insert(
+        "inserted".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.inserted as u64)),
+    );
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.unpack.v1".to_owned()),
+    );
+    root.insert("status".to_owned(), JsonValue::String("ok".to_owned()));
+    root.insert(
+        "verify_only".to_owned(),
+        JsonValue::Bool(report.verify_only),
+    );
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_unpack_human(report: &UnpackReport) -> String {
+    format!(
+        "verify_only={} entries={} inserted={} existed={} archive_bytes={} archive_sha256={}\n",
+        report.verify_only,
+        report.entries,
+        report.inserted,
+        report.existed,
+        report.archive_bytes,
+        report.archive_sha256.to_hex(),
+    )
+}
+
 fn usage_text() -> &'static str {
     "Usage:\n\
      \x20 merkle-task-cas plan           --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n\
@@ -2441,6 +2793,8 @@ fn usage_text() -> &'static str {
      \x20 merkle-task-cas diff           --base <trace.json> --target <trace.json> [--cas <dir>] [--json]\n\
      \x20 merkle-task-cas pin            --cas <dir> (--list | --name <pin> (--remove | --action <64hex>... | --workspace <dir> --manifest <file>)) [--json]\n\
      \x20 merkle-task-cas gc             --cas <dir> [--dry-run] [--recover-journal] [--break-stale-lock] [--keep-action <64hex>...] [--json]\n\
-     \x20 merkle-task-cas verify-cas     --cas <dir> [--json]\n\
+     \x20 merkle-task-cas pack           --cas <dir> --out <file> [--pin <name>] [--action <64hex>...] [--json]\n\
+     \x20 merkle-task-cas unpack         --in <file> [--cas <dir>] [--verify-only] [--overwrite-pins] [--json]\n\
+     \x20 merkle-task-cas verify-cas     --cas <dir> [--format human|json|sarif] [--json]\n\
      \x20 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n"
 }

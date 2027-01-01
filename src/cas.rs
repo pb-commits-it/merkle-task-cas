@@ -45,6 +45,38 @@ pub enum PutStatus {
 pub struct CorruptEntry {
     pub object: String,
     pub reason: String,
+    pub(crate) raw_uri_bytes: Option<Vec<u8>>,
+}
+
+impl CorruptEntry {
+    /// Creates a `CorruptEntry` for a UTF-8 object identifier or relative path.
+    pub fn new(object: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            object: object.into(),
+            reason: reason.into(),
+            raw_uri_bytes: None,
+        }
+    }
+
+    /// Creates a `CorruptEntry` carrying original raw OS filename bytes so URI formatters
+    /// percent-encode them deterministically in a single pass without double encoding.
+    pub fn with_raw_uri_bytes(
+        object: impl Into<String>,
+        reason: impl Into<String>,
+        raw_uri_bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            object: object.into(),
+            reason: reason.into(),
+            raw_uri_bytes: Some(raw_uri_bytes),
+        }
+    }
+
+    pub(crate) fn uri_source_bytes(&self) -> &[u8] {
+        self.raw_uri_bytes
+            .as_deref()
+            .unwrap_or(self.object.as_bytes())
+    }
 }
 
 /// Full report returned by `verify_cas`.
@@ -78,6 +110,17 @@ impl CasWriterHandle<'_> {
     ) -> Result<PutStatus, MtcError> {
         self.store
             .put_blob_from_file(self.canon, digest, src_path, expected_len, limits)
+    }
+
+    pub(crate) fn put_blob_from_reader<R: std::io::Read>(
+        &self,
+        digest: Digest,
+        reader: &mut R,
+        expected_len: u64,
+        limits: &ResourceLimits,
+    ) -> Result<PutStatus, MtcError> {
+        self.store
+            .put_blob_from_reader(self.canon, digest, reader, expected_len, limits)
     }
 
     pub(crate) fn put_tree(
@@ -907,6 +950,95 @@ impl CasStore {
         }
     }
 
+    pub(crate) fn put_blob_from_reader<R: std::io::Read>(
+        &self,
+        canon: &Path,
+        digest: Digest,
+        reader: &mut R,
+        expected_len: u64,
+        limits: &ResourceLimits,
+    ) -> Result<PutStatus, MtcError> {
+        let hex = digest.to_hex();
+        let shard_dir = self.ensure_shard_dir(canon, "objects", &hex)?;
+        let target = shard_dir.join(format!("{hex}.blob"));
+
+        if target_exists_checked(&target)? {
+            // Still drain and verify the incoming stream so streaming unpackers stay aligned!
+            let (computed, actual_len) = hash_blob_streaming::<R, std::io::Sink>(
+                reader,
+                expected_len,
+                limits.max_file_bytes,
+                ErrorCode::ResourceLimit,
+                ErrorCode::PackCorrupt,
+                None,
+            )?;
+            if computed != digest || actual_len != expected_len {
+                return Err(MtcError::new(
+                    ErrorCode::PackCorrupt,
+                    format!("blob {hex} stream digest mismatch"),
+                ));
+            }
+            let _ = self.stream_blob_verified::<std::io::Sink>(canon, digest, limits, None)?;
+            return Ok(PutStatus::Existed);
+        }
+
+        self.check_budget_before_put(expected_len, limits)?;
+        let tmp_path = self.stage_path(canon, &hex);
+        let guard = TempFileGuard::new(tmp_path.clone());
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                MtcError::new(
+                    ErrorCode::CasWriteFailed,
+                    format!("failed staging blob {}: {e}", tmp_path.display()),
+                )
+            })?;
+        let (computed, actual_len) = hash_blob_streaming(
+            reader,
+            expected_len,
+            limits.max_file_bytes,
+            ErrorCode::ResourceLimit,
+            ErrorCode::PackCorrupt,
+            Some(&mut dst),
+        )?;
+        if computed != digest || actual_len != expected_len {
+            return Err(MtcError::new(
+                ErrorCode::PackCorrupt,
+                format!("blob {hex} stream digest mismatch during commit"),
+            ));
+        }
+        dst.sync_all().map_err(|e| {
+            MtcError::new(
+                ErrorCode::CasWriteFailed,
+                format!("sync_all failed staging blob: {e}"),
+            )
+        })?;
+        drop(dst);
+
+        match fs::hard_link(&tmp_path, &target) {
+            Ok(()) => {
+                guard.remove_now();
+                fsync_dir_best_effort(&shard_dir);
+                self.record_inserted(actual_len);
+                Ok(PutStatus::Inserted)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                guard.remove_now();
+                let _ = self.stream_blob_verified::<std::io::Sink>(canon, digest, limits, None)?;
+                Ok(PutStatus::Existed)
+            }
+            Err(e) => {
+                guard.remove_now();
+                Err(MtcError::new(
+                    ErrorCode::CasWriteFailed,
+                    format!("hard_link failed committing blob {hex}: {e}"),
+                ))
+            }
+        }
+    }
+
     /// Atomically commits a canonical `.tree` object.
     ///
     /// Library callers writing directly to a shared CAS store must hold a live [`CasWriterLease`].
@@ -1219,10 +1351,10 @@ pub fn verify_cas_mutant_size_only(
                 .into_owned();
             if let Some(&want) = expected_sizes.get(&rel) {
                 if want != len {
-                    report.corrupt.push(CorruptEntry {
-                        object: rel,
-                        reason: format!("size mismatch: expected {want}, observed {len}"),
-                    });
+                    report.corrupt.push(CorruptEntry::new(
+                        rel,
+                        format!("size mismatch: expected {want}, observed {len}"),
+                    ));
                 }
             }
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -1331,17 +1463,17 @@ fn verify_cas_inner(
                 .to_string_lossy()
                 .into_owned();
             let Some((digest, ext)) = parse_sharded_object_path(&actions_root, &path) else {
-                corrupt.insert(CorruptEntry {
-                    object: rel_str,
-                    reason: "unexpected or malformed receipt path under actions/sha256".to_owned(),
-                });
+                corrupt.insert(CorruptEntry::new(
+                    rel_str,
+                    "unexpected or malformed receipt path under actions/sha256",
+                ));
                 continue;
             };
             if ext != "receipt" {
-                corrupt.insert(CorruptEntry {
-                    object: rel_str,
-                    reason: format!("unexpected extension .{ext} under actions/sha256"),
-                });
+                corrupt.insert(CorruptEntry::new(
+                    rel_str,
+                    format!("unexpected extension .{ext} under actions/sha256"),
+                ));
                 continue;
             }
             receipts += 1;
@@ -1369,10 +1501,7 @@ fn verify_cas_inner(
             match res {
                 Ok(r) => valid_receipts.push(r),
                 Err(e) if e.code == ErrorCode::CasCorrupt => {
-                    corrupt.insert(CorruptEntry {
-                        object: rel_str,
-                        reason: e.detail,
-                    });
+                    corrupt.insert(CorruptEntry::new(rel_str, e.detail));
                 }
                 Err(e) => return Err(e),
             }
@@ -1408,10 +1537,10 @@ fn verify_cas_inner(
                 .to_string_lossy()
                 .into_owned();
             let Some((digest, ext)) = parse_sharded_object_path(&objects_root, &path) else {
-                corrupt.insert(CorruptEntry {
-                    object: rel_str,
-                    reason: "unexpected or malformed object path under objects/sha256".to_owned(),
-                });
+                corrupt.insert(CorruptEntry::new(
+                    rel_str,
+                    "unexpected or malformed object path under objects/sha256",
+                ));
                 continue;
             };
             match ext.as_str() {
@@ -1423,10 +1552,7 @@ fn verify_cas_inner(
                         }
                         Err(e) if e.code == ErrorCode::CasCorrupt => {
                             corrupt_blobs.insert(digest);
-                            corrupt.insert(CorruptEntry {
-                                object: rel_str,
-                                reason: e.detail,
-                            });
+                            corrupt.insert(CorruptEntry::new(rel_str, e.detail));
                         }
                         Err(e) => return Err(e),
                     }
@@ -1439,10 +1565,7 @@ fn verify_cas_inner(
                         }
                         Err(e) if e.code == ErrorCode::CasCorrupt => {
                             corrupt_trees.insert(digest);
-                            corrupt.insert(CorruptEntry {
-                                object: rel_str,
-                                reason: e.detail,
-                            });
+                            corrupt.insert(CorruptEntry::new(rel_str, e.detail));
                         }
                         Err(e) => return Err(e),
                     }
@@ -1455,19 +1578,16 @@ fn verify_cas_inner(
                         }
                         Err(e) if e.code == ErrorCode::CasCorrupt => {
                             corrupt_actions.insert(digest);
-                            corrupt.insert(CorruptEntry {
-                                object: rel_str,
-                                reason: e.detail,
-                            });
+                            corrupt.insert(CorruptEntry::new(rel_str, e.detail));
                         }
                         Err(e) => return Err(e),
                     }
                 }
                 _ => {
-                    corrupt.insert(CorruptEntry {
-                        object: rel_str,
-                        reason: format!("unknown object extension .{ext}"),
-                    });
+                    corrupt.insert(CorruptEntry::new(
+                        rel_str,
+                        format!("unknown object extension .{ext}"),
+                    ));
                 }
             }
         }
@@ -1494,22 +1614,22 @@ fn verify_cas_inner(
                 }
             }
             if !resolved {
-                corrupt.insert(CorruptEntry {
-                    object: format!("missing-action:{}", receipt.action_digest.to_hex()),
-                    reason: "receipt references missing or corrupt .action object".to_owned(),
-                });
+                corrupt.insert(CorruptEntry::new(
+                    format!("missing-action:{}", receipt.action_digest.to_hex()),
+                    "receipt references missing or corrupt .action object",
+                ));
             }
         }
         let mut stack: Vec<(Digest, usize)> = vec![(receipt.output_tree_digest, 0)];
         while let Some((td, depth)) = stack.pop() {
             if depth > limits.max_path_depth {
-                corrupt.insert(CorruptEntry {
-                    object: format!("tree:{}", td.to_hex()),
-                    reason: format!(
+                corrupt.insert(CorruptEntry::new(
+                    format!("tree:{}", td.to_hex()),
+                    format!(
                         "tree depth exceeds MAX_PATH_DEPTH ({})",
                         limits.max_path_depth
                     ),
-                });
+                ));
                 continue;
             }
             if corrupt_trees.contains(&td) || !checked_trees.insert(td) {
@@ -1523,10 +1643,10 @@ fn verify_cas_inner(
                     }
                     Err(e) if e.code == ErrorCode::CasCorrupt => {
                         corrupt_trees.insert(td);
-                        corrupt.insert(CorruptEntry {
-                            object: format!("missing-tree:{}", td.to_hex()),
-                            reason: "referenced .tree object is missing from CAS".to_owned(),
-                        });
+                        corrupt.insert(CorruptEntry::new(
+                            format!("missing-tree:{}", td.to_hex()),
+                            "referenced .tree object is missing from CAS",
+                        ));
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -1551,13 +1671,13 @@ fn verify_cas_inner(
                                 .join(format!("{child_hex}.tree"))
                                 .exists();
                         if tree_collision {
-                            corrupt.insert(CorruptEntry {
-                                object: format!("tree:{}", td.to_hex()),
-                                reason: format!(
+                            corrupt.insert(CorruptEntry::new(
+                                format!("tree:{}", td.to_hex()),
+                                format!(
                                     "file entry {:?} references a .tree object {}",
                                     entry.name, child_hex
                                 ),
-                            });
+                            ));
                         } else if !valid_blobs.contains(&entry.child_digest) {
                             let mut resolved = false;
                             if !corrupt_blobs.contains(&entry.child_digest) {
@@ -1579,14 +1699,14 @@ fn verify_cas_inner(
                                 }
                             }
                             if !resolved {
-                                corrupt.insert(CorruptEntry {
-                                    object: format!("missing-blob:{child_hex}"),
-                                    reason: format!(
+                                corrupt.insert(CorruptEntry::new(
+                                    format!("missing-blob:{child_hex}"),
+                                    format!(
                                         "tree {} references missing or corrupt .blob {}",
                                         td.to_hex(),
                                         child_hex
                                     ),
-                                });
+                                ));
                             }
                         }
                     }
@@ -1737,10 +1857,10 @@ fn inspect_journal_for_verify(
                 ));
             }
             LockFileState::Corrupt { detail, .. } => {
-                corrupt.insert(CorruptEntry {
-                    object: rel_str.to_owned(),
-                    reason: format!("corrupt lock file: {detail}"),
-                });
+                corrupt.insert(CorruptEntry::new(
+                    rel_str,
+                    format!("corrupt lock file: {detail}"),
+                ));
             }
         }
     }
@@ -1762,17 +1882,11 @@ fn inspect_journal_for_verify(
                 Ok(bytes) => match decode_gc_journal_strict(&bytes, limits) {
                     Ok(_) => *pending_gc_journal = true,
                     Err(e) => {
-                        corrupt.insert(CorruptEntry {
-                            object: "journal/gc.journal".to_owned(),
-                            reason: e.detail,
-                        });
+                        corrupt.insert(CorruptEntry::new("journal/gc.journal", e.detail));
                     }
                 },
                 Err(e) => {
-                    corrupt.insert(CorruptEntry {
-                        object: "journal/gc.journal".to_owned(),
-                        reason: e.detail,
-                    });
+                    corrupt.insert(CorruptEntry::new("journal/gc.journal", e.detail));
                 }
             }
         }
@@ -1816,19 +1930,19 @@ fn inspect_journal_for_verify(
             lease_paths.sort();
             for p in lease_paths {
                 let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-                    corrupt.insert(CorruptEntry {
-                        object: "journal/leases".to_owned(),
-                        reason: "non-UTF-8 filename in journal/leases".to_owned(),
-                    });
+                    corrupt.insert(CorruptEntry::new(
+                        "journal/leases",
+                        "non-UTF-8 filename in journal/leases",
+                    ));
                     continue;
                 };
                 match gc::inspect_lock_file(canon, &["journal", "leases", fname], limits)? {
                     LockFileState::Absent | LockFileState::Valid { .. } => {}
                     LockFileState::Corrupt { detail, .. } => {
-                        corrupt.insert(CorruptEntry {
-                            object: format!("journal/leases/{fname}"),
-                            reason: format!("corrupt writer lease: {detail}"),
-                        });
+                        corrupt.insert(CorruptEntry::new(
+                            format!("journal/leases/{fname}"),
+                            format!("corrupt writer lease: {detail}"),
+                        ));
                     }
                 }
             }
@@ -1912,32 +2026,20 @@ fn verify_pins_dir(
             ));
         }
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-            corrupt.insert(CorruptEntry {
-                object: "pins".to_owned(),
-                reason: "non-UTF-8 entry in CAS pins/".to_owned(),
-            });
+            corrupt.insert(CorruptEntry::new("pins", "non-UTF-8 entry in CAS pins/"));
             continue;
         };
         let rel = format!("pins/{fname}");
         let Some(stem) = fname.strip_suffix(".pin") else {
-            corrupt.insert(CorruptEntry {
-                object: rel,
-                reason: "unexpected non-.pin file in pins/".to_owned(),
-            });
+            corrupt.insert(CorruptEntry::new(rel, "unexpected non-.pin file in pins/"));
             continue;
         };
         if !is_valid_pin_name(stem) {
-            corrupt.insert(CorruptEntry {
-                object: rel,
-                reason: format!("invalid pin name {stem:?}"),
-            });
+            corrupt.insert(CorruptEntry::new(rel, format!("invalid pin name {stem:?}")));
             continue;
         }
         if !folded_seen.insert(stem.to_ascii_lowercase()) {
-            corrupt.insert(CorruptEntry {
-                object: rel,
-                reason: "ASCII case-fold collision in pins/".to_owned(),
-            });
+            corrupt.insert(CorruptEntry::new(rel, "ASCII case-fold collision in pins/"));
             continue;
         }
         let (mut f, fmeta) =
@@ -1951,20 +2053,14 @@ fn verify_pins_dir(
         ) {
             Ok(b) => b,
             Err(e) => {
-                corrupt.insert(CorruptEntry {
-                    object: rel,
-                    reason: e.detail,
-                });
+                corrupt.insert(CorruptEntry::new(rel, e.detail));
                 continue;
             }
         };
         let pin = match decode_pin_strict(stem, &bytes, limits) {
             Ok(rec) => rec,
             Err(e) => {
-                corrupt.insert(CorruptEntry {
-                    object: rel,
-                    reason: e.detail,
-                });
+                corrupt.insert(CorruptEntry::new(rel, e.detail));
                 continue;
             }
         };
@@ -1974,13 +2070,13 @@ fn verify_pins_dir(
             let has_action =
                 valid_actions.contains(act) || cas.get_action_verified(canon, *act, limits).is_ok();
             if !has_receipt || !has_action {
-                corrupt.insert(CorruptEntry {
-                    object: rel.clone(),
-                    reason: format!(
+                corrupt.insert(CorruptEntry::new(
+                    rel.clone(),
+                    format!(
                         "pin {stem:?} references missing or corrupt action/receipt {}",
                         act.to_hex()
                     ),
-                });
+                ));
             }
         }
     }

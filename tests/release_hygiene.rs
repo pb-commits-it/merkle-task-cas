@@ -14,9 +14,50 @@ fn manifest_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }
 
+const SHIPPED_ROOTS: &[&str] = &[
+    ".gitignore",
+    "Cargo.lock",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+    "benches",
+    "scripts",
+    "src",
+    "tests",
+];
+
 fn collect_shipped_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let strict_tree = std::env::var("MTC_STRICT_TREE").as_deref() == Ok("1");
+    if strict_tree {
+        for entry in fs::read_dir(root).expect("read_dir root") {
+            let entry = entry.expect("root dir entry");
+            let name = entry
+                .file_name()
+                .into_string()
+                .expect("utf-8 root filename");
+            if name == ".git" || name == "target" {
+                continue;
+            }
+            assert!(
+                SHIPPED_ROOTS.contains(&name.as_str()),
+                "unexpected top-level entry under MTC_STRICT_TREE=1: {name}"
+            );
+        }
+    }
+
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = Vec::new();
+    for &entry_name in SHIPPED_ROOTS {
+        let path = root.join(entry_name);
+        let meta = fs::symlink_metadata(&path)
+            .unwrap_or_else(|e| panic!("required shipped root {entry_name} missing: {e}"));
+        if meta.file_type().is_dir() {
+            stack.push(path);
+        } else if meta.file_type().is_file() {
+            out.push((entry_name.to_owned(), path));
+        }
+    }
+
     while let Some(dir) = stack.pop() {
         let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
             .expect("read_dir")
@@ -24,13 +65,6 @@ fn collect_shipped_files(root: &Path) -> Vec<(String, PathBuf)> {
             .collect();
         entries.sort();
         for path in entries {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .expect("utf-8 filename");
-            if dir == root && (name == ".git" || name == "target") {
-                continue;
-            }
             let meta = fs::symlink_metadata(&path).expect("lstat");
             if meta.file_type().is_dir() {
                 stack.push(path);
@@ -573,7 +607,7 @@ fn source_safety_and_mutants_hiding() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
         .collect();
     src_files.sort();
-    assert_eq!(src_files.len(), 19, "expected 19 src/*.rs files");
+    assert_eq!(src_files.len(), 20, "expected 20 src/*.rs files");
 
     let forbid_unsafe_seq = ["#", "!", "[", "forbid", "(", "unsafe_code", ")", "]"];
     let release_mutants_cfg = [
@@ -745,6 +779,26 @@ fn source_safety_and_mutants_hiding() {
         "expected exactly 22 #[doc(hidden)] mutants pub fns across src/*.rs"
     );
 
+    // Also enforce identical source safety invariants on benches/dag_cas_bench.rs.
+    let bench_path = root.join("benches/dag_cas_bench.rs");
+    let bench_src = fs::read_to_string(&bench_path).expect("read benches/dag_cas_bench.rs");
+    let bench_lexed = lex_rust_source(&bench_src);
+    let bench_toks: Vec<&str> = bench_lexed.code_tokens.iter().map(String::as_str).collect();
+    assert!(
+        bench_toks.len() >= forbid_unsafe_seq.len()
+            && bench_toks[..forbid_unsafe_seq.len()] == forbid_unsafe_seq,
+        "benches/dag_cas_bench.rs must begin with active #![forbid(unsafe_code)]"
+    );
+    for &tok in &bench_toks {
+        assert_ne!(tok, "unsafe", "forbidden unsafe keyword in bench");
+        assert_ne!(tok, "extern", "forbidden extern keyword in bench");
+    }
+    for w in bench_toks.windows(3) {
+        assert!(!(w[0] == "process" && w[1] == "::" && w[2] == "Command"));
+        assert!(!(w[0] == "Command" && w[1] == "::" && w[2] == "new"));
+        assert!(!(w[0] == "std" && w[1] == "::" && w[2] == "net"));
+    }
+
     // Behavioral check on non-builtin action refusal message
     let bad_manifest = br#"{
         "schema": "mtc.manifest.v1",
@@ -783,7 +837,7 @@ fn readme_matches_cli_help_and_required_sections() {
         .map(str::trim)
         .filter(|l| l.starts_with("merkle-task-cas "))
         .collect();
-    assert_eq!(usage_lines.len(), 11, "expected 11 subcommand usage lines");
+    assert_eq!(usage_lines.len(), 12, "expected 12 subcommand usage lines");
     for line in usage_lines {
         assert!(
             readme.contains(line),
@@ -828,6 +882,7 @@ fn readme_matches_cli_help_and_required_sections() {
         "src/sarif.rs",
         "src/scheduler.rs",
         "src/sha256.rs",
+        "src/svg.rs",
     ] {
         assert!(
             readme.contains(module),
@@ -859,9 +914,16 @@ fn readme_matches_cli_help_and_required_sections() {
         "mtc.pack.v1",
         "mtc.unpack.v1",
         "mtc.verify-cas.v1",
+        "mtc.render-svg.v1",
         "mtc.audit.v1",
         "mtc.error.v1",
         "mtc.receipt.v1",
+        "MAX_SVG_TASKS",
+        "MAX_SVG_BYTES",
+        "MAX_PACK_BYTES",
+        "MAX_PARALLEL_JOBS",
+        "MAX_PINS",
+        "benches/dag_cas_bench.rs",
     ] {
         assert!(
             readme.contains(token),

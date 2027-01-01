@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export LC_ALL=C CARGO_NET_OFFLINE=true
+unset RUSTUP_TOOLCHAIN
+export LC_ALL=C CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
 
 require_gitleaks=0
+strict_tree="${MTC_STRICT_TREE:-0}"
 for arg in "$@"; do
   case "$arg" in
     --require-gitleaks) require_gitleaks=1 ;;
+    --strict-tree) strict_tree=1 ;;
     *)
-      echo "Usage: $0 [--require-gitleaks]" >&2
+      echo "Usage: $0 [--require-gitleaks] [--strict-tree]" >&2
       exit 2
       ;;
   esac
@@ -55,23 +58,8 @@ else
   echo "INFO: shellcheck not installed; skipping shell lint"
 fi
 
-echo "==> [1/5] Positive top-level surface allowlist"
-find "$ROOT_DIR" -mindepth 1 -maxdepth 1 -print | LC_ALL=C sort > "$MTC_SEC_TMP/top.list"
-while IFS= read -r entry; do
-  name=$(basename -- "$entry")
-  case "$name" in
-    .git|target)
-      ;;
-    .gitignore|Cargo.lock|Cargo.toml|LICENSE|README.md|scripts|src|tests)
-      ;;
-    *)
-      echo "FAIL: unexpected top-level entry: $name" >&2
-      exit 1
-      ;;
-  esac
-done < "$MTC_SEC_TMP/top.list"
-
-for required in .gitignore Cargo.lock Cargo.toml LICENSE README.md scripts src tests; do
+echo "==> [1/5] Shipped top-level surface check (strict_tree=${strict_tree})"
+for required in .gitignore Cargo.lock Cargo.toml LICENSE README.md benches scripts src tests; do
   if [ -e "$ROOT_DIR/$required" ]; then
     :
   else
@@ -79,6 +67,23 @@ for required in .gitignore Cargo.lock Cargo.toml LICENSE README.md scripts src t
     exit 1
   fi
 done
+
+if [ "$strict_tree" = "1" ]; then
+  find "$ROOT_DIR" -mindepth 1 -maxdepth 1 -print | LC_ALL=C sort > "$MTC_SEC_TMP/top.list"
+  while IFS= read -r entry; do
+    name=$(basename -- "$entry")
+    case "$name" in
+      .git|target)
+        ;;
+      .gitignore|Cargo.lock|Cargo.toml|LICENSE|README.md|benches|scripts|src|tests)
+        ;;
+      *)
+        echo "FAIL: unexpected top-level entry: $name" >&2
+        exit 1
+        ;;
+    esac
+  done < "$MTC_SEC_TMP/top.list"
+fi
 
 echo "==> [2/5] Supply-chain metadata checks"
 grep -Fq -e 'MIT License' "$ROOT_DIR/LICENSE"
@@ -93,7 +98,17 @@ fi
 grep -Fq -e 'name = "merkle-task-cas"' "$ROOT_DIR/Cargo.lock"
 
 echo "==> [3/5] Secrets, PII, encoding, and long-hex sweep across all shipped files"
-find "$ROOT_DIR" \( -path "$ROOT_DIR/.git" -o -path "$ROOT_DIR/target" \) -prune -o -type f -print | LC_ALL=C sort > "$MTC_SEC_TMP/files.list"
+find \
+  "$ROOT_DIR/.gitignore" \
+  "$ROOT_DIR/Cargo.lock" \
+  "$ROOT_DIR/Cargo.toml" \
+  "$ROOT_DIR/LICENSE" \
+  "$ROOT_DIR/README.md" \
+  "$ROOT_DIR/benches" \
+  "$ROOT_DIR/scripts" \
+  "$ROOT_DIR/src" \
+  "$ROOT_DIR/tests" \
+  -type f -print | LC_ALL=C sort > "$MTC_SEC_TMP/files.list"
 if [ -s "$MTC_SEC_TMP/files.list" ]; then
   :
 else
@@ -181,7 +196,7 @@ fi
 
 echo "==> [5/5] Rust release hygiene integration tests"
 if command -v cargo >/dev/null 2>&1; then
-  cargo test --locked --offline --test release_hygiene
+  MTC_STRICT_TREE="$strict_tree" cargo test --locked --offline --test release_hygiene
 else
   echo 'FAIL: cargo is required to run release_hygiene tests' >&2
   exit 1

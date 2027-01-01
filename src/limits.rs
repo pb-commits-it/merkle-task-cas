@@ -40,6 +40,8 @@ pub const MAX_PARALLEL_JOBS: usize = 64;
 pub const MAX_TRACE_BYTES: usize = 16 * 1024 * 1024;
 /// 576 MiB covers a full-capacity 512 MiB CAS plus 64 MiB of MTCP1 framing and pin headroom.
 pub const MAX_PACK_BYTES: u64 = 576 * 1024 * 1024;
+pub const MAX_SVG_TASKS: usize = 512;
+pub const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Runtime-configurable resource caps defaulting to the hard compile-time limits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +83,8 @@ pub struct ResourceLimits {
     pub max_parallel_jobs: usize,
     pub max_trace_bytes: usize,
     pub max_pack_bytes: u64,
+    pub max_svg_tasks: usize,
+    pub max_svg_bytes: usize,
 }
 
 impl Default for ResourceLimits {
@@ -123,6 +127,8 @@ impl Default for ResourceLimits {
             max_parallel_jobs: MAX_PARALLEL_JOBS,
             max_trace_bytes: MAX_TRACE_BYTES,
             max_pack_bytes: MAX_PACK_BYTES,
+            max_svg_tasks: MAX_SVG_TASKS,
+            max_svg_bytes: MAX_SVG_BYTES,
         }
     }
 }

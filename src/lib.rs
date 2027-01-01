@@ -20,6 +20,7 @@ pub mod path;
 pub mod sarif;
 pub mod scheduler;
 pub mod sha256;
+pub mod svg;
 
 pub use crate::cas::{CasState, CasStore, CasVerifyReport, CorruptEntry, PutStatus, verify_cas};
 pub use crate::dag::topo_sort_lex;
@@ -55,3 +56,4 @@ pub use crate::scheduler::{
     write_trace_atomic,
 };
 pub use crate::sha256::{Digest, Sha256};
+pub use crate::svg::{SvgOptions, SvgRenderReport, escape_xml, render_dag_svg, write_svg_atomic};

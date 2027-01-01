@@ -31,6 +31,7 @@ use crate::scheduler::{
     decode_trace_json, diff_traces, run_dag_parallel, write_trace_atomic,
 };
 use crate::sha256::Digest;
+use crate::svg::{SvgOptions, SvgRenderReport, render_dag_svg, write_svg_atomic};
 
 #[derive(Debug)]
 enum Command {
@@ -105,6 +106,15 @@ enum Command {
     VerifyCas {
         cas: PathBuf,
         format: VerifyCasFormat,
+    },
+    RenderSvg {
+        workspace: PathBuf,
+        manifest: PathBuf,
+        out: PathBuf,
+        cas: Option<PathBuf>,
+        trace: Option<PathBuf>,
+        title: Option<String>,
+        json: bool,
     },
     AuditHermetic {
         workspace: PathBuf,
@@ -519,6 +529,40 @@ pub fn run_os_args<W1: Write, W2: Write>(
                 }
             }
         }
+        Command::RenderSvg {
+            workspace,
+            manifest,
+            out,
+            cas,
+            trace,
+            title,
+            json,
+        } => match exec_render_svg(
+            &workspace,
+            &manifest,
+            &out,
+            cas.as_deref(),
+            trace.as_deref(),
+            title.as_deref(),
+            &limits,
+        ) {
+            Ok(report) => {
+                let output = if json {
+                    format_render_svg_json(&report)
+                } else {
+                    format_render_svg_human(&report)
+                };
+                if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
+                    emit_error(&e, json, stderr);
+                    return e.exit_code().as_u8();
+                }
+                ExitCode::Success.as_u8()
+            }
+            Err(e) => {
+                emit_error(&e, json, stderr);
+                e.exit_code().as_u8()
+            }
+        },
         Command::AuditHermetic {
             workspace,
             manifest,
@@ -579,7 +623,7 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
     if args.len() < 2 {
         return Err(MtcError::new(
             ErrorCode::CliUsage,
-            "missing subcommand; expected plan | run | explain | profile | diff | pin | gc | pack | unpack | verify-cas | audit-hermetic",
+            "missing subcommand; expected plan | run | explain | profile | diff | pin | gc | pack | unpack | verify-cas | render-svg | audit-hermetic",
         ));
     }
 
@@ -1331,6 +1375,77 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
             })
         }
 
+        "render-svg" => {
+            let mut workspace: Option<PathBuf> = None;
+            let mut manifest: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut cas: Option<PathBuf> = None;
+            let mut trace: Option<PathBuf> = None;
+            let mut title: Option<String> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--workspace" => {
+                        set_once(
+                            &mut workspace,
+                            take_flag_val(rest, &mut i, "--workspace")?,
+                            "--workspace",
+                        )?;
+                    }
+                    "--manifest" => {
+                        set_once(
+                            &mut manifest,
+                            take_flag_val(rest, &mut i, "--manifest")?,
+                            "--manifest",
+                        )?;
+                    }
+                    "--out" => {
+                        set_once(&mut out, take_flag_val(rest, &mut i, "--out")?, "--out")?;
+                    }
+                    "--cas" => {
+                        set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--trace" => {
+                        set_once(
+                            &mut trace,
+                            take_flag_val(rest, &mut i, "--trace")?,
+                            "--trace",
+                        )?;
+                    }
+                    "--title" => {
+                        let val = take_str_val(rest, &mut i, "--title")?;
+                        set_once_str(&mut title, val, "--title")?;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(MtcError::new(
+                            ErrorCode::CliUsage,
+                            format!("render-svg: unexpected argument {other:?}"),
+                        ));
+                    }
+                }
+            }
+            Ok(Command::RenderSvg {
+                workspace: workspace.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "render-svg: missing --workspace <dir>")
+                })?,
+                manifest: manifest.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "render-svg: missing --manifest <file>")
+                })?,
+                out: out.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "render-svg: missing --out <file.svg>")
+                })?,
+                cas,
+                trace,
+                title,
+                json,
+            })
+        }
+
         "audit-hermetic" => {
             let mut workspace: Option<PathBuf> = None;
             let mut manifest: Option<PathBuf> = None;
@@ -1637,6 +1752,57 @@ fn exec_pin_manifest(
     let raw = read_manifest_file(manifest_path, limits)?;
     let manifest = parse_manifest_with_cas(&raw, cas_rel.as_deref(), limits)?;
     pin_manifest_receipts(store, &ws_canon, &manifest, name, limits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_render_svg(
+    workspace: &Path,
+    manifest_path: &Path,
+    out_path: &Path,
+    cas_opt: Option<&Path>,
+    trace_path: Option<&Path>,
+    title_opt: Option<&str>,
+    limits: &ResourceLimits,
+) -> Result<SvgRenderReport, MtcError> {
+    verify_open_flags_self_test()?;
+    let ws_canon = canonicalize_dir(workspace)?;
+    let cas_path = cas_opt
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ws_canon.join(DEFAULT_CAS_REL));
+    let cas_rel = resolve_cas_rel_within_workspace(&ws_canon, &cas_path)?;
+    let raw = read_manifest_file(manifest_path, limits)?;
+    let manifest = parse_manifest_with_cas(&raw, cas_rel.as_deref(), limits)?;
+
+    let trace_opt = match trace_path {
+        Some(tp) => Some(read_trace_file(tp, limits)?),
+        None => None,
+    };
+    let model = if trace_opt.is_some() {
+        WeightModel::TraceDuration
+    } else {
+        WeightModel::Hops
+    };
+    let profile = analyze_critical_path(&ws_canon, &manifest, model, trace_opt.as_ref(), limits)?;
+    let plan_opt = if trace_opt.is_none() {
+        let store = CasStore::new(cas_path);
+        plan_dag(&ws_canon, &store, &manifest, limits).ok()
+    } else {
+        None
+    };
+
+    let opts = SvgOptions {
+        title: title_opt.unwrap_or("merkle-task-cas DAG").to_owned(),
+        limits: limits.clone(),
+    };
+    let (svg, report) = render_dag_svg(
+        &manifest,
+        &profile,
+        plan_opt.as_deref(),
+        trace_opt.as_ref(),
+        &opts,
+    )?;
+    write_svg_atomic(out_path, &svg)?;
+    Ok(report)
 }
 
 fn exec_audit(
@@ -2784,6 +2950,58 @@ fn format_unpack_human(report: &UnpackReport) -> String {
     )
 }
 
+fn format_render_svg_json(report: &SvgRenderReport) -> String {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "bytes".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.bytes as u64)),
+    );
+    root.insert(
+        "critical_path".to_owned(),
+        JsonValue::Array(
+            report
+                .critical_path
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    root.insert(
+        "edges".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.edges as u64)),
+    );
+    root.insert(
+        "nodes".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.nodes as u64)),
+    );
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.render-svg.v1".to_owned()),
+    );
+    root.insert(
+        "sha256".to_owned(),
+        JsonValue::String(report.sha256.to_hex()),
+    );
+    root.insert("status".to_owned(), JsonValue::String("ok".to_owned()));
+    root.insert(
+        "waves".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.waves as u64)),
+    );
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_render_svg_human(report: &SvgRenderReport) -> String {
+    format!(
+        "nodes={} edges={} waves={} bytes={} sha256={}\n",
+        report.nodes,
+        report.edges,
+        report.waves,
+        report.bytes,
+        report.sha256.to_hex(),
+    )
+}
+
 fn usage_text() -> &'static str {
     "Usage:\n\
      \x20 merkle-task-cas plan           --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n\
@@ -2796,5 +3014,6 @@ fn usage_text() -> &'static str {
      \x20 merkle-task-cas pack           --cas <dir> --out <file> [--pin <name>] [--action <64hex>...] [--json]\n\
      \x20 merkle-task-cas unpack         --in <file> [--cas <dir>] [--verify-only] [--overwrite-pins] [--json]\n\
      \x20 merkle-task-cas verify-cas     --cas <dir> [--format human|json|sarif] [--json]\n\
+     \x20 merkle-task-cas render-svg     --workspace <dir> --manifest <file> --out <file.svg> [--cas <dir>] [--trace <file>] [--title <text>] [--json]\n\
      \x20 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n"
 }

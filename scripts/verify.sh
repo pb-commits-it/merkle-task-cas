@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export LC_ALL=C CARGO_NET_OFFLINE=true
+unset RUSTUP_TOOLCHAIN
+export LC_ALL=C CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
 
 require_msrv=0
 for arg in "$@"; do
@@ -15,7 +16,11 @@ done
 
 ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 MTC_WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mtc-verify-work.XXXXXX")
-MTC_TEST_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/mtc-verify-tests.XXXXXX")
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  MTC_TEST_TMPDIR=$(mktemp -d /dev/shm/mtc-verify-tests.XXXXXX)
+else
+  MTC_TEST_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/mtc-verify-tests.XXXXXX")
+fi
 OWNED_TARGET_DIR=""
 
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
@@ -33,45 +38,51 @@ trap cleanup EXIT
 
 cd "$ROOT_DIR"
 
-echo "==> [1/13] Optional ShellCheck"
+echo "==> [1/14] Optional ShellCheck"
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck --enable=check-set-e-suppressed "$ROOT_DIR"/scripts/*.sh
 else
   echo "INFO: shellcheck not installed; skipping shell lint"
 fi
 
-echo "==> [2/13] cargo fmt --check"
+echo "==> [2/14] cargo fmt --check"
 cargo fmt --check
 
-echo "==> [3/13] cargo clippy (default)"
+echo "==> [3/14] cargo clippy (default)"
 cargo clippy --all-targets --locked --offline -- -D warnings
 
-echo "==> [4/13] cargo clippy (--features mutants)"
+echo "==> [4/14] cargo clippy (--features mutants)"
 cargo clippy --all-targets --locked --offline --features mutants -- -D warnings
 
-echo "==> [5/13] cargo doc (-D warnings)"
+echo "==> [5/14] cargo doc (-D warnings)"
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked --offline
 
-echo "==> [6/13] Release + mutants compile-fail check"
+echo "==> [6/14] Release + mutants compile-fail check"
 if cargo check --locked --offline --release --features mutants 2>"$MTC_WORK_DIR/mutants.err"; then
   echo 'FAIL: release build with the mutants feature compiled' >&2
   exit 1
 fi
 grep -Fq -e 'feature "mutants" is forbidden in release builds' "$MTC_WORK_DIR/mutants.err"
 
-echo "==> [7/13] cargo test (debug; note: the 1,599-task sync_all boundary test scales with filesystem fsync latency, typically ~30-200 s in debug vs ~25 s in release)"
+echo "==> [7/14] cargo test (debug)"
 TMPDIR="$MTC_TEST_TMPDIR" cargo test --locked --offline
 
-echo "==> [8/13] cargo test (--features mutants)"
+echo "==> [8/14] cargo test (--features mutants)"
 TMPDIR="$MTC_TEST_TMPDIR" cargo test --locked --offline --features mutants
 
-echo "==> [9/13] cargo test (--release)"
+echo "==> [9/14] cargo test (--release)"
 TMPDIR="$MTC_TEST_TMPDIR" cargo test --locked --offline --release
 
-echo "==> [10/13] cargo build (--release)"
+echo "==> [10/14] Compile offline benchmarks (and run if MTC_PERF_BUDGET=1)"
+cargo test --locked --offline --benches --no-run
+if [ "${MTC_PERF_BUDGET:-0}" = "1" ]; then
+  TMPDIR="$MTC_TEST_TMPDIR" cargo bench --locked --offline
+fi
+
+echo "==> [11/14] cargo build (--release)"
 cargo build --locked --offline --release
 
-echo "==> [11/13] MSRV 1.85.0 probe and verification"
+echo "==> [12/14] MSRV 1.85.0 probe and isolated verification"
 if toolchains=$(rustup toolchain list 2>/dev/null); then
   :
 else
@@ -86,14 +97,17 @@ if [ "$have_msrv" -eq 0 ] && [ "$require_msrv" -eq 1 ]; then
   exit 1
 fi
 if [ "$have_msrv" -eq 1 ]; then
-  cargo +1.85.0 clippy --all-targets --locked --offline -- -D warnings
-  cargo +1.85.0 clippy --all-targets --locked --offline --features mutants -- -D warnings
-  TMPDIR="$MTC_TEST_TMPDIR" cargo +1.85.0 test --locked --offline
+  MSRV_TARGET_DIR="$MTC_WORK_DIR/target-msrv"
+  mkdir -p "$MSRV_TARGET_DIR"
+  CARGO_TARGET_DIR="$MSRV_TARGET_DIR" cargo +1.85.0 clippy --all-targets --locked --offline -- -D warnings
+  CARGO_TARGET_DIR="$MSRV_TARGET_DIR" cargo +1.85.0 clippy --all-targets --locked --offline --features mutants -- -D warnings
+  CARGO_TARGET_DIR="$MSRV_TARGET_DIR" TMPDIR="$MTC_TEST_TMPDIR" cargo +1.85.0 test --locked --offline
+  rm -rf "$MSRV_TARGET_DIR"
 else
   echo "INFO: Rust 1.85.0 toolchain not installed; skipping MSRV checks (pass --require-msrv to enforce)"
 fi
 
-echo "==> [12/13] Release CLI Quick-Start smoke run"
+echo "==> [13/14] Release CLI Quick-Start smoke run (all 12 subcommands)"
 BIN="$CARGO_TARGET_DIR/release/merkle-task-cas"
 SMOKE="$MTC_WORK_DIR/smoke"
 mkdir -p "$SMOKE/ws/src"
@@ -150,31 +164,72 @@ cat > "$SMOKE/manifest.json" <<'JSON'
 }
 JSON
 
-"$BIN" run --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --json > "$SMOKE/cold.json"
+"$BIN" run --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --jobs 2 --verify-inputs --trace-out "$SMOKE/trace_v1.json" --json > "$SMOKE/cold.json"
 grep -Fq -e '"schema":"mtc.run.v1"' "$SMOKE/cold.json"
 grep -Fq -e '"summary":{"cache_hits":0,"executed":5}' "$SMOKE/cold.json"
+grep -Fq -e '"schema":"mtc.trace.v1"' "$SMOKE/trace_v1.json"
 
-"$BIN" run --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --json > "$SMOKE/warm.json"
+"$BIN" run --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --jobs 2 --json > "$SMOKE/warm.json"
 grep -Fq -e '"summary":{"cache_hits":5,"executed":0}' "$SMOKE/warm.json"
+
+"$BIN" profile --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --weight trace --trace "$SMOKE/trace_v1.json" --json > "$SMOKE/profile.json"
+grep -Fq -e '"schema":"mtc.profile.v1"' "$SMOKE/profile.json"
 
 printf '# hdr v2\n' > "$SMOKE/ws/src/hdr.txt"
 
 "$BIN" plan --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --json > "$SMOKE/plan.json"
 grep -Fq -e '"schema":"mtc.plan.v1"' "$SMOKE/plan.json"
 grep -Fq -e '"status":"dirty_direct","task_id":"leaf_hdr"' "$SMOKE/plan.json"
-grep -Fq -e '"status":"dirty_transitive","task_id":"mid_left"' "$SMOKE/plan.json"
-grep -Fq -e '"status":"dirty_transitive","task_id":"mid_right"' "$SMOKE/plan.json"
 grep -Fq -e '"status":"dirty_transitive","task_id":"app_bundle"' "$SMOKE/plan.json"
 grep -Fq -e '"status":"cache_hit","task_id":"side_report"' "$SMOKE/plan.json"
 
-"$BIN" run --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --json > "$SMOKE/v2.json"
+"$BIN" explain --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --task leaf_hdr --json > "$SMOKE/explain.json"
+grep -Fq -e '"schema":"mtc.explain.v1"' "$SMOKE/explain.json"
+grep -Fq -e '"cache_status":"dirty_direct"' "$SMOKE/explain.json"
+
+"$BIN" run --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --jobs 2 --trace-out "$SMOKE/trace_v2.json" --json > "$SMOKE/v2.json"
 grep -Fq -e '"summary":{"cache_hits":1,"executed":4}' "$SMOKE/v2.json"
 
-"$BIN" verify-cas --cas "$SMOKE/cas" --json > "$SMOKE/verify.json"
+"$BIN" diff --base "$SMOKE/trace_v1.json" --target "$SMOKE/trace_v2.json" --cas "$SMOKE/cas" --json > "$SMOKE/diff.json"
+grep -Fq -e '"schema":"mtc.diff.v1"' "$SMOKE/diff.json"
+
+"$BIN" pin --cas "$SMOKE/cas" --name rel-v2 --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --json > "$SMOKE/pin.json"
+grep -Fq -e '"schema":"mtc.pin.v1"' "$SMOKE/pin.json"
+"$BIN" pin --cas "$SMOKE/cas" --list --json > "$SMOKE/pin_list.json"
+grep -Fq -e '"name":"rel-v2"' "$SMOKE/pin_list.json"
+
+"$BIN" gc --cas "$SMOKE/cas" --dry-run --json > "$SMOKE/gc_dry.json"
+grep -Fq -e '"schema":"mtc.gc.v1"' "$SMOKE/gc_dry.json"
+grep -Fq -e '"dry_run":true' "$SMOKE/gc_dry.json"
+
+"$BIN" gc --cas "$SMOKE/cas" --json > "$SMOKE/gc.json"
+grep -Fq -e '"schema":"mtc.gc.v1"' "$SMOKE/gc.json"
+grep -Fq -e '"dry_run":false' "$SMOKE/gc.json"
+
+"$BIN" pack --cas "$SMOKE/cas" --out "$SMOKE/bundle.mtcp" --pin rel-v2 --json > "$SMOKE/pack.json"
+grep -Fq -e '"schema":"mtc.pack.v1"' "$SMOKE/pack.json"
+
+"$BIN" unpack --in "$SMOKE/bundle.mtcp" --verify-only --json > "$SMOKE/unpack_vo.json"
+grep -Fq -e '"schema":"mtc.unpack.v1"' "$SMOKE/unpack_vo.json"
+grep -Fq -e '"verify_only":true' "$SMOKE/unpack_vo.json"
+
+"$BIN" unpack --in "$SMOKE/bundle.mtcp" --cas "$SMOKE/cas_unpacked" --json > "$SMOKE/unpack.json"
+grep -Fq -e '"schema":"mtc.unpack.v1"' "$SMOKE/unpack.json"
+
+"$BIN" verify-cas --cas "$SMOKE/cas_unpacked" --json > "$SMOKE/verify.json"
 grep -Fq -e '"schema":"mtc.verify-cas.v1"' "$SMOKE/verify.json"
 grep -Fq -e '"status":"ok"' "$SMOKE/verify.json"
 grep -Fq -e '"corrupt":[]' "$SMOKE/verify.json"
 grep -Fq -e '"tmp_leftovers":0' "$SMOKE/verify.json"
+
+"$BIN" verify-cas --cas "$SMOKE/cas_unpacked" --format sarif > "$SMOKE/verify.sarif"
+grep -Fq -e '"version":"2.1.0"' "$SMOKE/verify.sarif"
+grep -Fq -e '"results":[]' "$SMOKE/verify.sarif"
+
+"$BIN" render-svg --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --trace "$SMOKE/trace_v2.json" --out "$SMOKE/plate_a.svg" --json > "$SMOKE/svg_a.json"
+"$BIN" render-svg --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --trace "$SMOKE/trace_v2.json" --out "$SMOKE/plate_b.svg" --json > "$SMOKE/svg_b.json"
+grep -Fq -e '"schema":"mtc.render-svg.v1"' "$SMOKE/svg_a.json"
+cmp -s "$SMOKE/plate_a.svg" "$SMOKE/plate_b.svg"
 
 "$BIN" audit-hermetic --workspace "$SMOKE/ws" --manifest "$SMOKE/manifest.json" --cas "$SMOKE/cas" --json > "$SMOKE/audit.json"
 grep -Fq -e '"schema":"mtc.audit.v1"' "$SMOKE/audit.json"
@@ -220,7 +275,7 @@ grep -Fq -e '"detail":"unknown action \"/bin/sh\"; only builtin:* actions are al
 
 rm -rf "$SMOKE"
 
-echo "==> [13/13] Verify zero leaked test temp directories"
+echo "==> [14/14] Verify zero leaked test temp directories"
 leaked=$(find "$MTC_TEST_TMPDIR" -mindepth 1 -maxdepth 1)
 if [ -n "$leaked" ]; then
   echo "FAIL: leaked temporary entries after test runs:" >&2

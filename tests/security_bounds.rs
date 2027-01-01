@@ -482,7 +482,7 @@ fn resource_caps_manifest_cas_and_audit_enforced_fail_closed() {
 
     let ver_out = run_cli(&["--version"]);
     assert_eq!(ver_out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("0.1.0"));
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     // 5. MAX_REPLACE_EXPANSION and MAX_SORT_LINES caps
     let cap_replace = ResourceLimits {

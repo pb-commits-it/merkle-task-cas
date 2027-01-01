@@ -12,6 +12,8 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 - `src/json.rs` — Iterative, stack-bounded strict RFC 8259 parser (rejecting UTF-8 BOM, invalid UTF-8, lone UTF-16 surrogates, and decoded duplicate keys in O(n) time) and canonical UTF-8-sorted serializer.
 - `src/path.rs` — Printable-ASCII `RelPath` validator (`0x20..=0x7E`), `.git`/`.hg` reservation, `--cas` exclusion, per-target `O_NOFOLLOW | O_NONBLOCK` safe open with startup `ELOOP` kernel self-test, and private `0o700` `create_dir` RAII sandboxes.
 - `src/scheduler.rs` — Bounded-concurrency parallel DAG scheduler (`--jobs`), deterministic replay traces (`mtc.trace.v1`), overflow-safe critical-path DP profiler (`profile`), and root-cause trace diff (`diff`).
+- `src/svg.rs` — Deterministic pure-integer-coordinate SVG 1.1 DAG & critical-path plate renderer (`render-svg`) with total XML 1.0 sanitization and zero active content.
+- `benches/dag_cas_bench.rs` — Pure-stdlib offline benchmark harness covering SHA-256 streaming, manifest parsing, 1,000-task Kahn + critical-path DP, parallel DAG execution, `MTCP1` pack/unpack, and SVG rendering.
 - `src/merkle.rs` — Prefix-free binary wire codecs for `MTC1:blob\0`, `MTC1:tree\0`, `MTC1:action\0`, `MTC1:receipt\0`, `MTC1:fingerprint\0`, `MTC1:argv\0`, and `MTC1:env\0` with strict canonical decoding and `2 MiB` `MAX_ACTION_BYTES` write/read consistency.
 - `src/pack.rs` — Bounded-memory streaming `MTCP1` binary archive exporter (`pack`) with bottom-up `(height, digest)` tree ordering and 2-pass verified atomic importer (`unpack`; fixed 64 KiB blob buffer + single metadata object <= 2 MiB + per-object digest/tree-aggregate tables bounded by `MAX_CAS_OBJECTS + MAX_PINS`).
 - `src/sarif.rs` — Pure-stdlib canonical SARIF 2.1.0 formatter (`verify-cas --format sarif`) with 7 unique rules (`MTC-CAS-001`..`MTC-CAS-007`) and single-pass RFC 3986 percent-encoding of artifact URIs.
@@ -161,6 +163,7 @@ merkle-task-cas gc             --cas <dir> [--dry-run] [--recover-journal] [--br
 merkle-task-cas pack           --cas <dir> --out <file> [--pin <name>] [--action <64hex>...] [--json]
 merkle-task-cas unpack         --in <file> [--cas <dir>] [--verify-only] [--overwrite-pins] [--json]
 merkle-task-cas verify-cas     --cas <dir> [--format human|json|sarif] [--json]
+merkle-task-cas render-svg     --workspace <dir> --manifest <file> --out <file.svg> [--cas <dir>] [--trace <file>] [--title <text>] [--json]
 merkle-task-cas audit-hermetic --workspace <dir> --manifest <file> [--cas <dir>] [--json]
 ```
 
@@ -207,6 +210,7 @@ Canonical JSON schemas:
 | `mtc.pack.v1` | `pack --json` (stdout) | `schema`, `status`, `entries`, `blobs`, `trees`, `actions`, `receipts`, `pins`, `archive_bytes`, `archive_sha256` |
 | `mtc.unpack.v1` | `unpack --json` (stdout) | `schema`, `status`, `verify_only`, `entries`, `inserted`, `existed`, `archive_bytes`, `archive_sha256` |
 | `mtc.verify-cas.v1` / SARIF 2.1.0 | `verify-cas --format json\|sarif` (stdout) | `mtc.verify-cas.v1` (`schema`, `status`, counts, `pending_gc_journal`, `stale_gc_lock`, `corrupt[]`) or SARIF 2.1.0 (`$schema`, `version`, `runs[]`, `MTC-CAS-001`..`MTC-CAS-007`) |
+| `mtc.render-svg.v1` | `render-svg --json` (stdout) | `schema`, `status`, `nodes`, `edges`, `waves`, `bytes`, `sha256`, `critical_path[]` |
 | `mtc.audit.v1` | `audit-hermetic --json` (stdout) | `schema`, `status`, `error_code`, `order`, `tasks[]` (`task_id`, `verdict`, `error_code`, `pass1_code`, `detail`) |
 | `mtc.error.v1` | Any failing `--json` command (stderr) | `schema`, `code`, `exit_code`, `detail` (plus optional `cycle`, `object`, `pass1_code`) |
 | `mtc.receipt.v1` | On-disk `<cas>/actions/sha256/<h[0..2]>/<h[2..4]>/<64hex>.receipt` | `schema`, `action_digest`, `output_tree_digest`, `exit_code`, `output_file_count`, `output_total_bytes`, `receipt_sha256` |
@@ -267,16 +271,19 @@ Default resource caps (`src/limits.rs`):
 | `MAX_PINS` / `MAX_PIN_ACTIONS` / `MAX_PIN_BYTES` | `1_024` / `8_192` / `1 MiB` |
 | `MAX_GC_JOURNAL_BYTES` / `MAX_LOCK_FILE_BYTES` | `16 MiB` / `1 KiB` |
 | `MAX_PARALLEL_JOBS` / `MAX_TRACE_BYTES` / `MAX_PACK_BYTES` | `64` / `16 MiB` / `576 MiB` |
+| `MAX_SVG_TASKS` / `MAX_SVG_BYTES` | `512` / `4 MiB` |
 
 ## Verification
 
 Run the offline, archive-safe verification and security scripts:
 
 ```bash
-./scripts/verify.sh                  # Full format, clippy, rustdoc, compile-fail, test, smoke, and optional MSRV 1.85.0 matrix
+./scripts/verify.sh                  # Full format, clippy, rustdoc, compile-fail, test, bench-build, 12-subcommand smoke, and optional MSRV 1.85.0 matrix
 ./scripts/verify.sh --require-msrv   # Same matrix, failing closed if Rust 1.85.0 is not installed
-./scripts/security.sh                # Surface allowlist, supply-chain, secret/PII/encoding sweep, optional gitleaks, and release_hygiene tests
+./scripts/security.sh                # Contributor/worktree-friendly shipped-root scan, supply-chain, secret/PII/encoding sweep, optional gitleaks, and release_hygiene tests
+./scripts/security.sh --strict-tree  # Same checks plus strict top-level tree allowlist (also enabled via MTC_STRICT_TREE=1)
 ./scripts/security.sh --require-gitleaks
+MTC_PERF_BUDGET=1 cargo bench --offline --locked  # Run offline pure-stdlib benchmarks with opt-in sanity ceilings
 ```
 
 Or run individual Cargo commands directly:
@@ -302,7 +309,7 @@ Notes:
 - Zero network access, zero third-party crates, zero `unsafe` code, and zero arbitrary process spawning (`std::process::Command` is never called in library or CLI code).
 - Manifests are restricted to the closed `builtin:*` registry and cannot target `.git`, `.hg`, or the active `--cas` directory under ASCII case-folding.
 - **Workspace overwrite scope:** An untrusted manifest can overwrite existing regular files inside `--workspace` outside `.git`, `.hg`, and the active `--cas` (for example build scripts or project configuration files) whenever `run` materializes declared `outputs` without `--cas-only`. Output materialization walks parent components without following symlinks, refuses symlinks/directories/special files at target paths, and atomically replaces existing regular files by copying verified CAS blobs via `O_EXCL` staging + `rename` (never hard-linking CAS blobs into the workspace).
-- Residual boundaries: concurrent same-UID intermediate directory rename races inside a live `--workspace` require OS-level mount isolation; unkeyed local CAS integrity detects bit-rot, dangling refs, and partial writes while privileged same-UID full-CAS recomputation requires cryptographic receipt signing, which is not implemented.
+- Residual boundaries: concurrent same-UID intermediate directory rename races inside a live `--workspace` require OS-level mount isolation; unkeyed local CAS integrity detects bit-rot, dangling refs, unexpected root entries, orphan tree corruption, and inconsistent receipt forgeries (count, total bytes, or declared output path-set mismatch), while a privileged same-UID attacker who recomputes a fully self-consistent receipt pointing at another valid tree with identical declared paths remains an unkeyed-CAS residual boundary requiring cryptographic receipt signing (not implemented). Always point `--cas` at a dedicated directory rather than a filesystem mount root containing entries such as `lost+found`.
 - **Reporting security issues:** Report vulnerabilities privately via GitHub Private Vulnerability Reporting / Security Advisories on the repository rather than opening a public issue.
 
 ## License

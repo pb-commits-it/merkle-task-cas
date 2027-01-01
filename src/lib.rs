@@ -16,6 +16,7 @@ pub mod limits;
 pub mod manifest;
 pub mod merkle;
 pub mod path;
+pub mod scheduler;
 pub mod sha256;
 
 pub use crate::cas::{CasState, CasStore, CasVerifyReport, CorruptEntry, PutStatus, verify_cas};
@@ -43,4 +44,10 @@ pub use crate::manifest::{
 };
 pub use crate::merkle::{ModeTag, Receipt, TreeEntry};
 pub use crate::path::RelPath;
+pub use crate::scheduler::{
+    DiffKind, ParallelRunOptions, ProfileReport, ReplayTrace, TaskDiffEntry, TaskProfileEntry,
+    TaskTraceEntry, TraceDiffReport, WeightModel, analyze_critical_path, compute_replay_digest,
+    decode_trace_json, diff_traces, encode_trace_json, run_dag_parallel, verify_replay_equivalence,
+    write_trace_atomic,
+};
 pub use crate::sha256::{Digest, Sha256};

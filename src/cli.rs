@@ -24,6 +24,10 @@ use crate::path::{
     O_NOFOLLOW, O_NONBLOCK, canonicalize_dir, read_file_bounded, resolve_cas_rel_within_workspace,
     verify_open_flags_self_test,
 };
+use crate::scheduler::{
+    ParallelRunOptions, ProfileReport, TraceDiffReport, WeightModel, analyze_critical_path,
+    decode_trace_json, diff_traces, run_dag_parallel, write_trace_atomic,
+};
 use crate::sha256::Digest;
 
 #[derive(Debug)]
@@ -43,6 +47,8 @@ enum Command {
         no_cache: bool,
         cas_only: bool,
         verify_inputs: bool,
+        jobs: usize,
+        trace_out: Option<PathBuf>,
         json: bool,
     },
     Explain {
@@ -51,6 +57,20 @@ enum Command {
         task: String,
         cas: Option<PathBuf>,
         against_action: Option<Digest>,
+        json: bool,
+    },
+    Profile {
+        workspace: PathBuf,
+        manifest: PathBuf,
+        cas: Option<PathBuf>,
+        weight: WeightModel,
+        trace: Option<PathBuf>,
+        json: bool,
+    },
+    Diff {
+        base: PathBuf,
+        target: PathBuf,
+        cas: Option<PathBuf>,
         json: bool,
     },
     Pin {
@@ -159,6 +179,8 @@ pub fn run_os_args<W1: Write, W2: Write>(
             no_cache,
             cas_only,
             verify_inputs,
+            jobs,
+            trace_out,
             json,
         } => match exec_run(
             &workspace,
@@ -167,6 +189,8 @@ pub fn run_os_args<W1: Write, W2: Write>(
             no_cache,
             cas_only,
             verify_inputs,
+            jobs,
+            trace_out.as_deref(),
             &limits,
         ) {
             Ok(entries) => {
@@ -174,6 +198,61 @@ pub fn run_os_args<W1: Write, W2: Write>(
                     format_run_json(&entries)
                 } else {
                     format_run_human(&entries)
+                };
+                if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
+                    emit_error(&e, json, stderr);
+                    return e.exit_code().as_u8();
+                }
+                ExitCode::Success.as_u8()
+            }
+            Err(e) => {
+                emit_error(&e, json, stderr);
+                e.exit_code().as_u8()
+            }
+        },
+        Command::Profile {
+            workspace,
+            manifest,
+            cas,
+            weight,
+            trace,
+            json,
+        } => match exec_profile(
+            &workspace,
+            &manifest,
+            cas.as_deref(),
+            weight,
+            trace.as_deref(),
+            &limits,
+        ) {
+            Ok(report) => {
+                let output = if json {
+                    format_profile_json(&report)
+                } else {
+                    format_profile_human(&report)
+                };
+                if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
+                    emit_error(&e, json, stderr);
+                    return e.exit_code().as_u8();
+                }
+                ExitCode::Success.as_u8()
+            }
+            Err(e) => {
+                emit_error(&e, json, stderr);
+                e.exit_code().as_u8()
+            }
+        },
+        Command::Diff {
+            base,
+            target,
+            cas,
+            json,
+        } => match exec_diff(&base, &target, cas.as_deref(), &limits) {
+            Ok(report) => {
+                let output = if json {
+                    format_diff_json(&report)
+                } else {
+                    format_diff_human(&report)
                 };
                 if let Err(e) = write_stdout_checked(stdout, output.as_bytes()) {
                     emit_error(&e, json, stderr);
@@ -408,7 +487,7 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
     if args.len() < 2 {
         return Err(MtcError::new(
             ErrorCode::CliUsage,
-            "missing subcommand; expected plan | run | explain | pin | gc | verify-cas | audit-hermetic",
+            "missing subcommand; expected plan | run | explain | profile | diff | pin | gc | verify-cas | audit-hermetic",
         ));
     }
 
@@ -490,6 +569,8 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
             let mut no_cache = false;
             let mut cas_only = false;
             let mut verify_inputs = false;
+            let mut jobs: Option<usize> = None;
+            let mut trace_out: Option<PathBuf> = None;
             let mut json = false;
             let mut i = 0usize;
             while i < rest.len() {
@@ -523,6 +604,35 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
                         verify_inputs = true;
                         i += 1;
                     }
+                    "--jobs" => {
+                        let raw = take_str_val(rest, &mut i, "--jobs")?;
+                        let n: usize = raw.parse().map_err(|_| {
+                            MtcError::new(
+                                ErrorCode::CliUsage,
+                                format!("run: invalid --jobs value {raw:?}"),
+                            )
+                        })?;
+                        if jobs.is_some() {
+                            return Err(MtcError::new(
+                                ErrorCode::CliUsage,
+                                "duplicate flag --jobs",
+                            ));
+                        }
+                        if n == 0 {
+                            return Err(MtcError::new(
+                                ErrorCode::CliUsage,
+                                "run: --jobs must be at least 1",
+                            ));
+                        }
+                        jobs = Some(n);
+                    }
+                    "--trace-out" => {
+                        set_once(
+                            &mut trace_out,
+                            take_flag_val(rest, &mut i, "--trace-out")?,
+                            "--trace-out",
+                        )?;
+                    }
                     "--json" => {
                         json = true;
                         i += 1;
@@ -546,6 +656,142 @@ fn parse_cli_args(args: &[OsString]) -> Result<Command, MtcError> {
                 no_cache,
                 cas_only,
                 verify_inputs,
+                jobs: jobs.unwrap_or(1),
+                trace_out,
+                json,
+            })
+        }
+
+        "profile" => {
+            let mut workspace: Option<PathBuf> = None;
+            let mut manifest: Option<PathBuf> = None;
+            let mut cas: Option<PathBuf> = None;
+            let mut weight: Option<WeightModel> = None;
+            let mut trace: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--workspace" => {
+                        set_once(
+                            &mut workspace,
+                            take_flag_val(rest, &mut i, "--workspace")?,
+                            "--workspace",
+                        )?;
+                    }
+                    "--manifest" => {
+                        set_once(
+                            &mut manifest,
+                            take_flag_val(rest, &mut i, "--manifest")?,
+                            "--manifest",
+                        )?;
+                    }
+                    "--cas" => {
+                        set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--weight" => {
+                        let raw = take_str_val(rest, &mut i, "--weight")?;
+                        if weight.is_some() {
+                            return Err(MtcError::new(
+                                ErrorCode::CliUsage,
+                                "duplicate flag --weight",
+                            ));
+                        }
+                        weight = Some(match raw.as_str() {
+                            "hops" => WeightModel::Hops,
+                            "bytes" => WeightModel::Bytes,
+                            "trace" => WeightModel::TraceDuration,
+                            _ => {
+                                return Err(MtcError::new(
+                                    ErrorCode::CliUsage,
+                                    format!(
+                                        "profile: invalid --weight {raw:?}; expected hops | bytes | trace"
+                                    ),
+                                ));
+                            }
+                        });
+                    }
+                    "--trace" => {
+                        set_once(
+                            &mut trace,
+                            take_flag_val(rest, &mut i, "--trace")?,
+                            "--trace",
+                        )?;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(MtcError::new(
+                            ErrorCode::CliUsage,
+                            format!("profile: unexpected argument {other:?}"),
+                        ));
+                    }
+                }
+            }
+            let model = weight.unwrap_or(WeightModel::Hops);
+            if model == WeightModel::TraceDuration && trace.is_none() {
+                return Err(MtcError::new(
+                    ErrorCode::CliUsage,
+                    "profile: --weight trace requires --trace <file>",
+                ));
+            }
+            Ok(Command::Profile {
+                workspace: workspace.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "profile: missing --workspace <dir>")
+                })?,
+                manifest: manifest.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "profile: missing --manifest <file>")
+                })?,
+                cas,
+                weight: model,
+                trace,
+                json,
+            })
+        }
+
+        "diff" => {
+            let mut base: Option<PathBuf> = None;
+            let mut target: Option<PathBuf> = None;
+            let mut cas: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--base" => {
+                        set_once(&mut base, take_flag_val(rest, &mut i, "--base")?, "--base")?;
+                    }
+                    "--target" => {
+                        set_once(
+                            &mut target,
+                            take_flag_val(rest, &mut i, "--target")?,
+                            "--target",
+                        )?;
+                    }
+                    "--cas" => {
+                        set_once(&mut cas, take_flag_val(rest, &mut i, "--cas")?, "--cas")?;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(MtcError::new(
+                            ErrorCode::CliUsage,
+                            format!("diff: unexpected argument {other:?}"),
+                        ));
+                    }
+                }
+            }
+            Ok(Command::Diff {
+                base: base.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "diff: missing --base <trace.json>")
+                })?,
+                target: target.ok_or_else(|| {
+                    MtcError::new(ErrorCode::CliUsage, "diff: missing --target <trace.json>")
+                })?,
+                cas,
                 json,
             })
         }
@@ -941,23 +1187,23 @@ fn set_once_str(slot: &mut Option<String>, val: String, flag: &str) -> Result<()
     Ok(())
 }
 
-fn read_manifest_file(path: &Path, limits: &ResourceLimits) -> Result<Vec<u8>, MtcError> {
+fn read_regular_file_capped(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, MtcError> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         MtcError::new(
             ErrorCode::Io,
-            format!("failed to stat manifest {}: {e}", path.display()),
+            format!("failed to stat {label} {}: {e}", path.display()),
         )
     })?;
     if meta.file_type().is_symlink() {
         return Err(MtcError::new(
             ErrorCode::SymlinkForbidden,
-            format!("manifest {} must not be a symlink", path.display()),
+            format!("{label} {} must not be a symlink", path.display()),
         ));
     }
     if !meta.file_type().is_file() {
         return Err(MtcError::new(
             ErrorCode::SpecialFileForbidden,
-            format!("manifest {} is not a regular file", path.display()),
+            format!("{label} {} is not a regular file", path.display()),
         ));
     }
     let mut file = OpenOptions::new()
@@ -967,25 +1213,37 @@ fn read_manifest_file(path: &Path, limits: &ResourceLimits) -> Result<Vec<u8>, M
         .map_err(|e| {
             MtcError::new(
                 ErrorCode::Io,
-                format!("failed to open manifest {}: {e}", path.display()),
+                format!("failed to open {label} {}: {e}", path.display()),
             )
         })?;
     let fmeta = file
         .metadata()
-        .map_err(|e| MtcError::new(ErrorCode::Io, format!("manifest fstat failed: {e}")))?;
+        .map_err(|e| MtcError::new(ErrorCode::Io, format!("{label} fstat failed: {e}")))?;
     if !fmeta.file_type().is_file() {
         return Err(MtcError::new(
             ErrorCode::SpecialFileForbidden,
-            format!("manifest {} is not a regular file", path.display()),
+            format!("{label} {} is not a regular file", path.display()),
         ));
     }
     read_file_bounded(
         &mut file,
         fmeta.len(),
-        limits.max_manifest_bytes as u64,
+        max_bytes,
         ErrorCode::ResourceLimit,
         ErrorCode::Io,
     )
+}
+
+fn read_manifest_file(path: &Path, limits: &ResourceLimits) -> Result<Vec<u8>, MtcError> {
+    read_regular_file_capped(path, limits.max_manifest_bytes as u64, "manifest")
+}
+
+fn read_trace_file(
+    path: &Path,
+    limits: &ResourceLimits,
+) -> Result<crate::scheduler::ReplayTrace, MtcError> {
+    let raw = read_regular_file_capped(path, limits.max_trace_bytes as u64, "trace")?;
+    decode_trace_json(&raw, limits)
 }
 
 fn exec_plan(
@@ -1006,6 +1264,7 @@ fn exec_plan(
     plan_dag(&ws_canon, &store, &manifest, limits)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_run(
     workspace: &Path,
     manifest_path: &Path,
@@ -1013,6 +1272,8 @@ fn exec_run(
     no_cache: bool,
     cas_only: bool,
     verify_inputs: bool,
+    jobs: usize,
+    trace_out: Option<&Path>,
     limits: &ResourceLimits,
 ) -> Result<Vec<TaskRunEntry>, MtcError> {
     verify_open_flags_self_test()?;
@@ -1024,16 +1285,67 @@ fn exec_run(
     let raw = read_manifest_file(manifest_path, limits)?;
     let manifest = parse_manifest_with_cas(&raw, cas_rel.as_deref(), limits)?;
     let store = CasStore::new(cas_path);
-    let opts = RunOptions {
+    let base = RunOptions {
         no_cache,
         cas_only,
         limits: limits.clone(),
     };
-    if verify_inputs {
-        run_dag_checked_inputs(&ws_canon, &store, &manifest, opts)
+    if jobs > 1 || trace_out.is_some() {
+        let (entries, trace) = run_dag_parallel(
+            &ws_canon,
+            &store,
+            &manifest,
+            ParallelRunOptions {
+                base,
+                jobs,
+                verify_input_stability: verify_inputs,
+            },
+        )?;
+        if let Some(tp) = trace_out {
+            write_trace_atomic(tp, &trace)?;
+        }
+        Ok(entries)
+    } else if verify_inputs {
+        run_dag_checked_inputs(&ws_canon, &store, &manifest, base)
     } else {
-        run_dag(&ws_canon, &store, &manifest, opts)
+        run_dag(&ws_canon, &store, &manifest, base)
     }
+}
+
+fn exec_profile(
+    workspace: &Path,
+    manifest_path: &Path,
+    cas_opt: Option<&Path>,
+    weight: WeightModel,
+    trace_path: Option<&Path>,
+    limits: &ResourceLimits,
+) -> Result<ProfileReport, MtcError> {
+    verify_open_flags_self_test()?;
+    let ws_canon = canonicalize_dir(workspace)?;
+    let cas_path = cas_opt
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ws_canon.join(DEFAULT_CAS_REL));
+    let cas_rel = resolve_cas_rel_within_workspace(&ws_canon, &cas_path)?;
+    let raw = read_manifest_file(manifest_path, limits)?;
+    let manifest = parse_manifest_with_cas(&raw, cas_rel.as_deref(), limits)?;
+    let trace_opt = match trace_path {
+        Some(p) => Some(read_trace_file(p, limits)?),
+        None => None,
+    };
+    analyze_critical_path(&ws_canon, &manifest, weight, trace_opt.as_ref(), limits)
+}
+
+fn exec_diff(
+    base_path: &Path,
+    target_path: &Path,
+    cas_opt: Option<&Path>,
+    limits: &ResourceLimits,
+) -> Result<TraceDiffReport, MtcError> {
+    verify_open_flags_self_test()?;
+    let base = read_trace_file(base_path, limits)?;
+    let target = read_trace_file(target_path, limits)?;
+    let store_opt = cas_opt.map(CasStore::open);
+    diff_traces(&base, &target, store_opt.as_ref(), limits)
 }
 
 fn exec_explain(
@@ -1894,11 +2206,239 @@ fn format_gc_human(report: &GcReport) -> String {
     )
 }
 
+fn format_profile_json(report: &ProfileReport) -> String {
+    let tasks = report
+        .tasks
+        .iter()
+        .map(|t| {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "earliest_finish".to_owned(),
+                JsonValue::Number(JsonNumber::U64(t.earliest_finish)),
+            );
+            m.insert(
+                "earliest_start".to_owned(),
+                JsonValue::Number(JsonNumber::U64(t.earliest_start)),
+            );
+            m.insert(
+                "latest_finish".to_owned(),
+                JsonValue::Number(JsonNumber::U64(t.latest_finish)),
+            );
+            m.insert(
+                "latest_start".to_owned(),
+                JsonValue::Number(JsonNumber::U64(t.latest_start)),
+            );
+            m.insert(
+                "on_critical_path".to_owned(),
+                JsonValue::Bool(t.on_critical_path),
+            );
+            m.insert(
+                "slack".to_owned(),
+                JsonValue::Number(JsonNumber::U64(t.slack)),
+            );
+            m.insert("task_id".to_owned(), JsonValue::String(t.task_id.clone()));
+            m.insert(
+                "wave".to_owned(),
+                JsonValue::Number(JsonNumber::U64(t.wave as u64)),
+            );
+            m.insert(
+                "weight".to_owned(),
+                JsonValue::Number(JsonNumber::U64(t.weight)),
+            );
+            JsonValue::Object(m)
+        })
+        .collect();
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "critical_path".to_owned(),
+        JsonValue::Array(
+            report
+                .critical_path
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    root.insert(
+        "critical_path_weight".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.critical_path_weight)),
+    );
+    root.insert(
+        "max_wave_width".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.max_wave_width as u64)),
+    );
+    root.insert(
+        "milli_parallelism".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.milli_parallelism)),
+    );
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.profile.v1".to_owned()),
+    );
+    root.insert("tasks".to_owned(), JsonValue::Array(tasks));
+    root.insert(
+        "total_edges".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.total_edges as u64)),
+    );
+    root.insert(
+        "total_tasks".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.total_tasks as u64)),
+    );
+    root.insert(
+        "total_work".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.total_work)),
+    );
+    root.insert(
+        "wave_count".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.wave_count as u64)),
+    );
+    root.insert(
+        "weight_model".to_owned(),
+        JsonValue::String(report.weight_model.as_str().to_owned()),
+    );
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_profile_human(report: &ProfileReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "weight_model={} tasks={} edges={} waves={} max_wave_width={} total_work={} critical_path_weight={} milli_parallelism={}",
+        report.weight_model.as_str(),
+        report.total_tasks,
+        report.total_edges,
+        report.wave_count,
+        report.max_wave_width,
+        report.total_work,
+        report.critical_path_weight,
+        report.milli_parallelism
+    );
+    let _ = writeln!(out, "critical_path={}", report.critical_path.join(" -> "));
+    for t in &report.tasks {
+        let _ = writeln!(
+            out,
+            "{} wave={} weight={} es={} ef={} ls={} lf={} slack={} critical={}",
+            t.task_id,
+            t.wave,
+            t.weight,
+            t.earliest_start,
+            t.earliest_finish,
+            t.latest_start,
+            t.latest_finish,
+            t.slack,
+            t.on_critical_path
+        );
+    }
+    out
+}
+
+fn format_diff_json(report: &TraceDiffReport) -> String {
+    let tasks = report
+        .tasks
+        .iter()
+        .map(|t| {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "action_changes".to_owned(),
+                JsonValue::Array(
+                    t.action_changes
+                        .iter()
+                        .map(action_key_change_to_json)
+                        .collect(),
+                ),
+            );
+            m.insert(
+                "base_action".to_owned(),
+                match t.base_action {
+                    Some(d) => JsonValue::String(d.to_hex()),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "base_output".to_owned(),
+                match t.base_output {
+                    Some(d) => JsonValue::String(d.to_hex()),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "kind".to_owned(),
+                JsonValue::String(t.kind.as_str().to_owned()),
+            );
+            m.insert(
+                "target_action".to_owned(),
+                match t.target_action {
+                    Some(d) => JsonValue::String(d.to_hex()),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "target_output".to_owned(),
+                match t.target_output {
+                    Some(d) => JsonValue::String(d.to_hex()),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert("task_id".to_owned(), JsonValue::String(t.task_id.clone()));
+            JsonValue::Object(m)
+        })
+        .collect();
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "added".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.added as u64)),
+    );
+    root.insert(
+        "changed".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.changed as u64)),
+    );
+    root.insert(
+        "removed".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.removed as u64)),
+    );
+    root.insert(
+        "schema".to_owned(),
+        JsonValue::String("mtc.diff.v1".to_owned()),
+    );
+    root.insert("tasks".to_owned(), JsonValue::Array(tasks));
+    root.insert(
+        "unchanged".to_owned(),
+        JsonValue::Number(JsonNumber::U64(report.unchanged as u64)),
+    );
+    json::to_canonical_line(&JsonValue::Object(root))
+}
+
+fn format_diff_human(report: &TraceDiffReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "unchanged={} changed={} added={} removed={}",
+        report.unchanged, report.changed, report.added, report.removed
+    );
+    for t in &report.tasks {
+        let _ = writeln!(
+            out,
+            "{:<22} {} changes={}",
+            t.kind.as_str(),
+            t.task_id,
+            t.action_changes.len()
+        );
+    }
+    out
+}
+
 fn usage_text() -> &'static str {
     "Usage:\n\
      \x20 merkle-task-cas plan           --workspace <dir> --manifest <file> [--cas <dir>] [--json]\n\
-     \x20 merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--verify-inputs] [--json]\n\
+     \x20 merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--verify-inputs] [--jobs <n>] [--trace-out <file>] [--json]\n\
      \x20 merkle-task-cas explain        --workspace <dir> --manifest <file> --task <id> [--cas <dir>] [--against-action <64hex>] [--json]\n\
+     \x20 merkle-task-cas profile        --workspace <dir> --manifest <file> [--cas <dir>] [--weight hops|bytes|trace] [--trace <file>] [--json]\n\
+     \x20 merkle-task-cas diff           --base <trace.json> --target <trace.json> [--cas <dir>] [--json]\n\
      \x20 merkle-task-cas pin            --cas <dir> (--list | --name <pin> (--remove | --action <64hex>... | --workspace <dir> --manifest <file>)) [--json]\n\
      \x20 merkle-task-cas gc             --cas <dir> [--dry-run] [--recover-journal] [--break-stale-lock] [--keep-action <64hex>...] [--json]\n\
      \x20 merkle-task-cas verify-cas     --cas <dir> [--json]\n\

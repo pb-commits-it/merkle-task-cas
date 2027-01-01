@@ -11,6 +11,7 @@ Offline, pure-stdlib Rust (`edition = "2024"`, MSRV `1.85.0`, `#![forbid(unsafe_
 - `src/limits.rs` — Compile-time default resource caps (`MAX_*`) and runtime-configurable `ResourceLimits`.
 - `src/json.rs` — Iterative, stack-bounded strict RFC 8259 parser (rejecting UTF-8 BOM, invalid UTF-8, lone UTF-16 surrogates, and decoded duplicate keys in O(n) time) and canonical UTF-8-sorted serializer.
 - `src/path.rs` — Printable-ASCII `RelPath` validator (`0x20..=0x7E`), `.git`/`.hg` reservation, `--cas` exclusion, per-target `O_NOFOLLOW | O_NONBLOCK` safe open with startup `ELOOP` kernel self-test, and private `0o700` `create_dir` RAII sandboxes.
+- `src/scheduler.rs` — Bounded-concurrency parallel DAG scheduler (`--jobs`), deterministic replay traces (`mtc.trace.v1`), overflow-safe critical-path DP profiler (`profile`), and root-cause trace diff (`diff`).
 - `src/merkle.rs` — Prefix-free binary wire codecs for `MTC1:blob\0`, `MTC1:tree\0`, `MTC1:action\0`, `MTC1:receipt\0`, `MTC1:fingerprint\0`, `MTC1:argv\0`, and `MTC1:env\0` with strict canonical decoding and `2 MiB` `MAX_ACTION_BYTES` write/read consistency.
 - `src/manifest.rs` — Ordered 10-rule `mtc.manifest.v1` static validator with ASCII case-fold disjointness (including directory-prefix case-folding) and static `--out` binding.
 - `src/dag.rs` — Deterministic Kahn lexicographical min-heap scheduler and iterative ascending `(node, next_neighbor_idx)` canonical cycle witness extractor.
@@ -149,8 +150,10 @@ Every task executes inside a private `0o700` per-task sandbox containing only it
 
 ```text
 merkle-task-cas plan           --workspace <dir> --manifest <file> [--cas <dir>] [--json]
-merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--verify-inputs] [--json]
+merkle-task-cas run            --workspace <dir> --manifest <file> [--cas <dir>] [--no-cache] [--cas-only] [--verify-inputs] [--jobs <n>] [--trace-out <file>] [--json]
 merkle-task-cas explain        --workspace <dir> --manifest <file> --task <id> [--cas <dir>] [--against-action <64hex>] [--json]
+merkle-task-cas profile        --workspace <dir> --manifest <file> [--cas <dir>] [--weight hops|bytes|trace] [--trace <file>] [--json]
+merkle-task-cas diff           --base <trace.json> --target <trace.json> [--cas <dir>] [--json]
 merkle-task-cas pin            --cas <dir> (--list | --name <pin> (--remove | --action <64hex>... | --workspace <dir> --manifest <file>)) [--json]
 merkle-task-cas gc             --cas <dir> [--dry-run] [--recover-journal] [--break-stale-lock] [--keep-action <64hex>...] [--json]
 merkle-task-cas verify-cas     --cas <dir> [--json]
@@ -165,6 +168,9 @@ Additional flags and options:
 - `--no-cache` (`run` only) — Force re-execution of every task and verify receipt determinism against any existing cached receipt.
 - `--cas-only` (`run` only) — Commit task outputs to the CAS without materializing outputs into `--workspace`.
 - `--verify-inputs` (`run` only) — Re-hash declared workspace inputs after task execution and before committing to CAS to detect external mid-run workspace drift (`ERR_INPUT_MODIFIED_DURING_RUN`, exit `1`).
+- `--jobs <n>` (`run` only) — Execute independent DAG waves concurrently up to `n` threads (`1..=MAX_PARALLEL_JOBS`) with exact `--jobs 1` error equivalence and Kahn-prefix workspace materialization.
+- `--trace-out <file>` (`run` only) — Atomically write a canonical `mtc.trace.v1` deterministic replay trace (`replay_digest` invariant across cold/warm and `--jobs 1..=64`).
+- `--weight hops|bytes|trace` (`profile` only) — Select task weight model for overflow-safe critical-path DP (`trace` requires `--trace <file>`).
 - `--against-action <64hex>` (`explain` only) — Diff the task's current action preimage field-by-field against a previously stored `.action` digest in `--cas`.
 - `--dry-run` (`gc` only) — Compute mark-and-sweep reclamation strictly read-only without mutating any byte in `--cas`.
 - `--recover-journal` (`gc` only) — Recover an interrupted `<cas>/journal/gc.journal` after re-marking against current pins, `--keep-action`, and any valid receipts absent from the journal; if only a dead `gc.lock` exists with no journal, reclaims the dead lock cleanly without sweeping.
@@ -189,6 +195,9 @@ Canonical JSON schemas:
 | `mtc.plan.v1` | `plan --json` (stdout) | `schema`, `order`, `tasks[]` (`task_id`, `status`, `action_digest`, `cached_output_tree`, `dirty_deps`) |
 | `mtc.run.v1` | `run --json` (stdout) | `schema`, `order`, `summary` (`executed`, `cache_hits`), `tasks[]` (`task_id`, `status`, `action_digest`, `input_tree_digest`, `output_tree_digest`, `receipt_sha256`) |
 | `mtc.explain.v1` | `explain --json` (stdout) | `schema`, `task_id`, `cache_status`, `cached_output_tree`, `dirty_deps`, `action_digest`, `fingerprint_digest`, `argv_digest`, `env_digest`, `input_tree_digest`, `action_preimage_bytes`, `inputs[]`, `dep_output_digests`, `against_action`, `changes[]` |
+| `mtc.trace.v1` | `run --trace-out <file>` | `schema`, `jobs`, `order`, `replay_digest`, `tasks[]` (`task_id`, `wave`, `kahn_rank`, `status`, digests, bytes, `duration_us`) |
+| `mtc.profile.v1` | `profile --json` (stdout) | `schema`, `weight_model`, `total_tasks`, `total_edges`, `wave_count`, `max_wave_width`, `total_work`, `critical_path_weight`, `milli_parallelism`, `critical_path[]`, `tasks[]` |
+| `mtc.diff.v1` | `diff --json` (stdout) | `schema`, `unchanged`, `changed`, `added`, `removed`, `tasks[]` (`task_id`, `kind`, `base_*`, `target_*`, `action_changes[]`) |
 | `mtc.pin.v1` | `pin --json` (stdout) and `<cas>/pins/<name>.pin` | `schema`, `name`, `action_digests[]`, `pin_sha256` (or `pins[]` / `removed`) |
 | `mtc.gc.v1` | `gc --json` (stdout) | `schema`, `status`, `dry_run`, `recovered_journal`, `recovered_torn_journal`, `reclaimed_stale_lock`, `pinned_roots`, `reachable_objects`, `reclaimed_*`, `remaining_*` |
 | `mtc.verify-cas.v1` | `verify-cas --json` (stdout) | `schema`, `status`, `blobs`, `trees`, `actions`, `receipts`, `total_bytes`, `tmp_leftovers`, `pending_gc_journal`, `stale_gc_lock`, `corrupt[]` (`object`, `reason`) |
@@ -251,6 +260,7 @@ Default resource caps (`src/limits.rs`):
 | `MAX_VERSION_FILE_BYTES` | `64` B |
 | `MAX_PINS` / `MAX_PIN_ACTIONS` / `MAX_PIN_BYTES` | `1_024` / `8_192` / `1 MiB` |
 | `MAX_GC_JOURNAL_BYTES` / `MAX_LOCK_FILE_BYTES` | `16 MiB` / `1 KiB` |
+| `MAX_PARALLEL_JOBS` / `MAX_TRACE_BYTES` | `64` / `16 MiB` |
 
 ## Verification
 

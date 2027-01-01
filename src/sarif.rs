@@ -71,7 +71,9 @@ pub fn percent_encode_uri_bytes(raw: &[u8]) -> String {
 /// Classifies a `CorruptEntry` into its deterministic SARIF `(rule_id, rule_index)` pair.
 pub fn classify_corrupt_rule(entry: &CorruptEntry) -> (&'static str, usize) {
     let obj = entry.object.as_str();
-    let idx = if obj.starts_with("missing-action:")
+    let idx = if entry.reason.contains("top-level entry in CAS root") {
+        5
+    } else if obj.starts_with("missing-action:")
         || obj.starts_with("missing-tree:")
         || obj.starts_with("missing-blob:")
     {

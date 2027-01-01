@@ -741,8 +741,8 @@ fn source_safety_and_mutants_hiding() {
     }
 
     assert_eq!(
-        total_hidden_mutants_pub_fns, 21,
-        "expected exactly 21 #[doc(hidden)] mutants pub fns across src/*.rs"
+        total_hidden_mutants_pub_fns, 22,
+        "expected exactly 22 #[doc(hidden)] mutants pub fns across src/*.rs"
     );
 
     // Behavioral check on non-builtin action refusal message

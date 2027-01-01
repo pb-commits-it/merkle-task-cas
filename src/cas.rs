@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -19,6 +20,7 @@ use crate::path::{
     RelPath, TempFileGuard, ensure_parent_dirs_no_symlink, fsync_dir_best_effort, next_temp_seq,
     open_regular_components_checked, read_file_bounded,
 };
+use crate::sarif::percent_encode_uri_bytes;
 use crate::sha256::{Digest, Sha256};
 
 pub const MTC1_VERSION_BYTES: &[u8] = b"MTC1\n";
@@ -1300,6 +1302,8 @@ enum VerifyMode {
     Strict,
     #[cfg(feature = "mutants")]
     LenientReceipt,
+    #[cfg(feature = "mutants")]
+    SkipReceiptBinding,
 }
 
 /// Fault-injection variant (`mutants` feature): checks only file presence and byte length against recorded sizes,
@@ -1391,6 +1395,23 @@ pub fn verify_cas_mutant_lenient_receipt(
     verify_cas_inner(cas, &canon, limits, VerifyMode::LenientReceipt)
 }
 
+/// Fault-injection variant (`mutants` feature): skips receipt file-count, byte-sum, and
+/// declared-output path-set binding verification so poisoning tests prove discrimination.
+#[cfg(feature = "mutants")]
+#[doc(hidden)]
+pub fn verify_cas_mutant_skip_receipt_binding(
+    cas: &CasStore,
+    limits: &ResourceLimits,
+) -> Result<CasVerifyReport, MtcError> {
+    let canon = match cas.check_version_readonly()? {
+        CasState::Initialized(c) => c,
+        CasState::Uninitialized => {
+            return Err(MtcError::cas_corrupt("VERSION", "CAS uninitialized"));
+        }
+    };
+    verify_cas_inner(cas, &canon, limits, VerifyMode::SkipReceiptBinding)
+}
+
 fn verify_cas_inner(
     cas: &CasStore,
     canon: &Path,
@@ -1405,15 +1426,19 @@ fn verify_cas_inner(
     let mut total_bytes = 0u64;
     let mut corrupt: BTreeSet<CorruptEntry> = BTreeSet::new();
 
-    let mut valid_blobs: BTreeSet<Digest> = BTreeSet::new();
+    let mut blob_lengths: BTreeMap<Digest, u64> = BTreeMap::new();
     let mut corrupt_blobs: BTreeSet<Digest> = BTreeSet::new();
     let mut valid_trees: BTreeMap<Digest, Vec<TreeEntry>> = BTreeMap::new();
     let mut corrupt_trees: BTreeSet<Digest> = BTreeSet::new();
-    let mut valid_actions: BTreeSet<Digest> = BTreeSet::new();
+    let mut valid_actions: BTreeMap<Digest, merkle::DecodedAction> = BTreeMap::new();
     let mut corrupt_actions: BTreeSet<Digest> = BTreeSet::new();
     let mut valid_receipts: Vec<Receipt> = Vec::new();
     let mut pending_gc_journal = false;
     let mut stale_gc_lock = false;
+
+    // 0. Check CAS root top-level positive allowlist hygiene (symlinks/special files exit 2;
+    // unexpected top-level entries flagged deterministically as MTC-CAS-006).
+    check_cas_root_hygiene(canon, &mut corrupt)?;
 
     // Snapshot GC epoch and inspect journal/ BEFORE walking CAS objects so active GC fails closed
     // with ERR_CAS_LOCKED (exit 3) while dead post-crash locks and valid pending journals are
@@ -1479,6 +1504,8 @@ fn verify_cas_inner(
             receipts += 1;
             let res = match mode {
                 VerifyMode::Strict => cas.get_receipt_verified(canon, digest, limits),
+                #[cfg(feature = "mutants")]
+                VerifyMode::SkipReceiptBinding => cas.get_receipt_verified(canon, digest, limits),
                 #[cfg(feature = "mutants")]
                 VerifyMode::LenientReceipt => {
                     let hex = digest.to_hex();
@@ -1547,8 +1574,8 @@ fn verify_cas_inner(
                 "blob" => {
                     blobs += 1;
                     match cas.stream_blob_verified::<std::io::Sink>(canon, digest, limits, None) {
-                        Ok(_) => {
-                            valid_blobs.insert(digest);
+                        Ok(blen) => {
+                            blob_lengths.insert(digest, blen);
                         }
                         Err(e) if e.code == ErrorCode::CasCorrupt => {
                             corrupt_blobs.insert(digest);
@@ -1573,8 +1600,8 @@ fn verify_cas_inner(
                 "action" => {
                     actions += 1;
                     match cas.get_action_verified(canon, digest, limits) {
-                        Ok(_) => {
-                            valid_actions.insert(digest);
+                        Ok(decoded) => {
+                            valid_actions.insert(digest, decoded);
                         }
                         Err(e) if e.code == ErrorCode::CasCorrupt => {
                             corrupt_actions.insert(digest);
@@ -1593,17 +1620,30 @@ fn verify_cas_inner(
         }
     }
 
-    // Cross-reference integrity: every valid receipt must resolve its .action, .tree, and .blob refs.
-    // Concurrent fallback: if a lookup misses in the walked maps (e.g. concurrent activity), verify that specific
-    // object directly on disk before reporting ERR_CAS_CORRUPT.
-    let mut checked_trees: BTreeSet<Digest> = BTreeSet::new();
+    // Cross-reference integrity + Receipt-to-Action & Receipt-to-Tree binding:
+    // Every valid receipt must resolve its .action, .tree, and .blob refs AND match exact output
+    // file count, total byte sum, and declared output path set.
+    let check_receipt_binding = {
+        #[cfg(feature = "mutants")]
+        {
+            mode != VerifyMode::SkipReceiptBinding
+        }
+        #[cfg(not(feature = "mutants"))]
+        {
+            true
+        }
+    };
+
+    let mut checked_trees_global: BTreeSet<Digest> = BTreeSet::new();
     for receipt in &valid_receipts {
-        if !valid_actions.contains(&receipt.action_digest) {
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            valid_actions.entry(receipt.action_digest)
+        {
             let mut resolved = false;
             if !corrupt_actions.contains(&receipt.action_digest) {
                 match cas.get_action_verified(canon, receipt.action_digest, limits) {
-                    Ok(_) => {
-                        valid_actions.insert(receipt.action_digest);
+                    Ok(decoded) => {
+                        slot.insert(decoded);
                         actions += 1;
                         resolved = true;
                     }
@@ -1620,94 +1660,386 @@ fn verify_cas_inner(
                 ));
             }
         }
-        let mut stack: Vec<(Digest, usize)> = vec![(receipt.output_tree_digest, 0)];
-        while let Some((td, depth)) = stack.pop() {
-            if depth > limits.max_path_depth {
+
+        // Walk receipt.output_tree_digest with iterative 3-color cycle detection and collect exact
+        // leaf path set & byte sum for binding verification.
+        let mut leaf_paths: BTreeSet<String> = BTreeSet::new();
+        let mut tree_total_bytes: u64 = 0;
+        let mut tree_walk_clean = true;
+        let mut path_stack: Vec<(Digest, String, usize, usize)> =
+            vec![(receipt.output_tree_digest, String::new(), 0, 0)];
+        let mut active_ancestors: BTreeSet<Digest> = BTreeSet::new();
+        active_ancestors.insert(receipt.output_tree_digest);
+
+        while let Some((td, prefix, depth, idx)) = path_stack.last_mut() {
+            let cur_td = *td;
+            let cur_depth = *depth;
+            if cur_depth > limits.max_path_depth {
                 corrupt.insert(CorruptEntry::new(
-                    format!("tree:{}", td.to_hex()),
+                    format!("tree:{}", cur_td.to_hex()),
                     format!(
                         "tree depth exceeds MAX_PATH_DEPTH ({})",
                         limits.max_path_depth
                     ),
                 ));
+                tree_walk_clean = false;
+                active_ancestors.remove(&cur_td);
+                path_stack.pop();
                 continue;
             }
-            if corrupt_trees.contains(&td) || !checked_trees.insert(td) {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(slot) = valid_trees.entry(td) {
-                match cas.get_tree_verified(canon, td, limits) {
-                    Ok(loaded) => {
-                        slot.insert(loaded);
-                        trees += 1;
-                    }
-                    Err(e) if e.code == ErrorCode::CasCorrupt => {
-                        corrupt_trees.insert(td);
-                        corrupt.insert(CorruptEntry::new(
-                            format!("missing-tree:{}", td.to_hex()),
-                            "referenced .tree object is missing from CAS",
-                        ));
-                        continue;
-                    }
-                    Err(e) => return Err(e),
+            if *idx == 0 {
+                if corrupt_trees.contains(&cur_td) {
+                    tree_walk_clean = false;
+                    active_ancestors.remove(&cur_td);
+                    path_stack.pop();
+                    continue;
                 }
+                if let std::collections::btree_map::Entry::Vacant(slot) = valid_trees.entry(cur_td)
+                {
+                    match cas.get_tree_verified(canon, cur_td, limits) {
+                        Ok(loaded) => {
+                            slot.insert(loaded);
+                            trees += 1;
+                        }
+                        Err(e) if e.code == ErrorCode::CasCorrupt => {
+                            corrupt_trees.insert(cur_td);
+                            corrupt.insert(CorruptEntry::new(
+                                format!("missing-tree:{}", cur_td.to_hex()),
+                                "referenced .tree object is missing from CAS",
+                            ));
+                            tree_walk_clean = false;
+                            active_ancestors.remove(&cur_td);
+                            path_stack.pop();
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Some(entries) = valid_trees.get(&cur_td) {
+                    if cur_depth > 0 && entries.is_empty() {
+                        corrupt.insert(CorruptEntry::new(
+                            format!("tree:{}", cur_td.to_hex()),
+                            "non-root tree object must not be empty",
+                        ));
+                        tree_walk_clean = false;
+                    }
+                }
+                checked_trees_global.insert(cur_td);
             }
-            let Some(entries) = valid_trees.get(&td).cloned() else {
+
+            let entry_opt = valid_trees.get(&cur_td).and_then(|v| v.get(*idx)).cloned();
+            let Some(entry) = entry_opt else {
+                active_ancestors.remove(&cur_td);
+                path_stack.pop();
                 continue;
             };
-            for entry in &entries {
-                match entry.mode_tag {
-                    ModeTag::Directory => {
-                        stack.push((entry.child_digest, depth + 1));
+            *idx += 1;
+
+            let full_path = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+
+            match entry.mode_tag {
+                ModeTag::Directory => {
+                    let child_hex = entry.child_digest.to_hex();
+                    let blob_collision = blob_lengths.contains_key(&entry.child_digest)
+                        || canon
+                            .join("objects")
+                            .join("sha256")
+                            .join(&child_hex[0..2])
+                            .join(&child_hex[2..4])
+                            .join(format!("{child_hex}.blob"))
+                            .exists();
+                    if blob_collision {
+                        corrupt.insert(CorruptEntry::new(
+                            format!("tree:{}", cur_td.to_hex()),
+                            format!(
+                                "directory entry {:?} references a .blob object {}",
+                                entry.name, child_hex
+                            ),
+                        ));
+                        tree_walk_clean = false;
+                    } else if active_ancestors.contains(&entry.child_digest) {
+                        corrupt.insert(CorruptEntry::new(
+                            format!("tree:{}", cur_td.to_hex()),
+                            format!("cyclic .tree reference to {child_hex}"),
+                        ));
+                        tree_walk_clean = false;
+                    } else if cur_depth.saturating_add(1) >= limits.max_path_depth {
+                        corrupt.insert(CorruptEntry::new(
+                            format!("tree:{}", cur_td.to_hex()),
+                            format!(
+                                "directory nesting exceeds MAX_PATH_DEPTH ({})",
+                                limits.max_path_depth
+                            ),
+                        ));
+                        tree_walk_clean = false;
+                    } else {
+                        active_ancestors.insert(entry.child_digest);
+                        path_stack.push((entry.child_digest, full_path, cur_depth + 1, 0));
                     }
-                    ModeTag::RegularFile | ModeTag::ExecutableFile => {
-                        let child_hex = entry.child_digest.to_hex();
-                        let tree_collision = valid_trees.contains_key(&entry.child_digest)
-                            || canon
-                                .join("objects")
-                                .join("sha256")
-                                .join(&child_hex[0..2])
-                                .join(&child_hex[2..4])
-                                .join(format!("{child_hex}.tree"))
-                                .exists();
-                        if tree_collision {
-                            corrupt.insert(CorruptEntry::new(
-                                format!("tree:{}", td.to_hex()),
-                                format!(
-                                    "file entry {:?} references a .tree object {}",
-                                    entry.name, child_hex
-                                ),
-                            ));
-                        } else if !valid_blobs.contains(&entry.child_digest) {
-                            let mut resolved = false;
-                            if !corrupt_blobs.contains(&entry.child_digest) {
+                }
+                ModeTag::RegularFile | ModeTag::ExecutableFile => {
+                    let child_hex = entry.child_digest.to_hex();
+                    let tree_collision = valid_trees.contains_key(&entry.child_digest)
+                        || canon
+                            .join("objects")
+                            .join("sha256")
+                            .join(&child_hex[0..2])
+                            .join(&child_hex[2..4])
+                            .join(format!("{child_hex}.tree"))
+                            .exists();
+                    if tree_collision {
+                        corrupt.insert(CorruptEntry::new(
+                            format!("tree:{}", cur_td.to_hex()),
+                            format!(
+                                "file entry {:?} references a .tree object {}",
+                                entry.name, child_hex
+                            ),
+                        ));
+                        tree_walk_clean = false;
+                    } else {
+                        let resolved_len =
+                            if let Some(&blen) = blob_lengths.get(&entry.child_digest) {
+                                Some(blen)
+                            } else if !corrupt_blobs.contains(&entry.child_digest) {
                                 match cas.stream_blob_verified::<std::io::Sink>(
                                     canon,
                                     entry.child_digest,
                                     limits,
                                     None,
                                 ) {
-                                    Ok(_) => {
-                                        valid_blobs.insert(entry.child_digest);
+                                    Ok(blen) => {
+                                        blob_lengths.insert(entry.child_digest, blen);
                                         blobs += 1;
-                                        resolved = true;
+                                        Some(blen)
                                     }
                                     Err(e) if e.code == ErrorCode::CasCorrupt => {
                                         corrupt_blobs.insert(entry.child_digest);
+                                        None
                                     }
                                     Err(e) => return Err(e),
                                 }
+                            } else {
+                                None
+                            };
+                        match resolved_len {
+                            Some(blen) => {
+                                if leaf_paths.len() >= limits.max_total_io_files {
+                                    corrupt.insert(CorruptEntry::new(
+                                        format!("tree:{}", receipt.output_tree_digest.to_hex()),
+                                        format!(
+                                            "output tree leaf count exceeds MAX_TOTAL_IO_FILES ({})",
+                                            limits.max_total_io_files
+                                        ),
+                                    ));
+                                    tree_walk_clean = false;
+                                } else {
+                                    leaf_paths.insert(full_path);
+                                    tree_total_bytes = tree_total_bytes.saturating_add(blen);
+                                }
                             }
-                            if !resolved {
+                            None => {
                                 corrupt.insert(CorruptEntry::new(
                                     format!("missing-blob:{child_hex}"),
                                     format!(
                                         "tree {} references missing or corrupt .blob {}",
-                                        td.to_hex(),
+                                        cur_td.to_hex(),
                                         child_hex
                                     ),
                                 ));
+                                tree_walk_clean = false;
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        if check_receipt_binding && tree_walk_clean {
+            if leaf_paths.len() as u64 != receipt.output_file_count
+                || tree_total_bytes != receipt.output_total_bytes
+            {
+                corrupt.insert(CorruptEntry::new(
+                    format!("receipt:{}", receipt.action_digest.to_hex()),
+                    format!(
+                        "receipt binding mismatch: receipt claims ({} files, {} bytes), output tree has ({} files, {} bytes)",
+                        receipt.output_file_count,
+                        receipt.output_total_bytes,
+                        leaf_paths.len(),
+                        tree_total_bytes
+                    ),
+                ));
+            }
+            if let Some(decoded_action) = valid_actions.get(&receipt.action_digest) {
+                let declared_set: BTreeSet<String> = decoded_action
+                    .declared_output_paths
+                    .iter()
+                    .cloned()
+                    .collect();
+                if leaf_paths != declared_set {
+                    corrupt.insert(CorruptEntry::new(
+                        format!("receipt:{}", receipt.action_digest.to_hex()),
+                        "receipt output tree leaf path set does not match action declared_output_paths",
+                    ));
+                }
+            }
+        }
+    }
+
+    // Full .tree graph integrity (including orphan trees) via iterative 3-color DFS with
+    // concurrent-safe direct disk fallback!
+    let all_known_trees: Vec<Digest> = valid_trees.keys().copied().collect();
+    let mut dfs_color: BTreeMap<Digest, u8> = BTreeMap::new(); // 0=White, 1=Gray, 2=Black
+    for root_td in all_known_trees {
+        if checked_trees_global.contains(&root_td) || dfs_color.get(&root_td).copied() == Some(2) {
+            continue;
+        }
+        let mut stack: Vec<(Digest, usize, usize)> = vec![(root_td, 0, 0)];
+        dfs_color.insert(root_td, 1);
+
+        while let Some((td, depth, idx)) = stack.last_mut() {
+            let cur_td = *td;
+            let cur_depth = *depth;
+            if cur_depth > limits.max_path_depth {
+                corrupt.insert(CorruptEntry::new(
+                    format!("tree:{}", cur_td.to_hex()),
+                    format!(
+                        "orphan tree depth exceeds MAX_PATH_DEPTH ({})",
+                        limits.max_path_depth
+                    ),
+                ));
+                dfs_color.insert(cur_td, 2);
+                stack.pop();
+                continue;
+            }
+            let entry_opt = valid_trees.get(&cur_td).and_then(|v| v.get(*idx)).cloned();
+            let Some(entry) = entry_opt else {
+                dfs_color.insert(cur_td, 2);
+                checked_trees_global.insert(cur_td);
+                stack.pop();
+                continue;
+            };
+            *idx += 1;
+
+            let child_d = entry.child_digest;
+            let child_hex = child_d.to_hex();
+            match entry.mode_tag {
+                ModeTag::Directory => {
+                    let blob_collision = blob_lengths.contains_key(&child_d)
+                        || canon
+                            .join("objects")
+                            .join("sha256")
+                            .join(&child_hex[0..2])
+                            .join(&child_hex[2..4])
+                            .join(format!("{child_hex}.blob"))
+                            .exists();
+                    if blob_collision {
+                        corrupt.insert(CorruptEntry::new(
+                            format!("tree:{}", cur_td.to_hex()),
+                            format!(
+                                "directory entry {:?} references a .blob object {}",
+                                entry.name, child_hex
+                            ),
+                        ));
+                        continue;
+                    }
+                    if dfs_color.get(&child_d).copied() == Some(1) {
+                        corrupt.insert(CorruptEntry::new(
+                            format!("tree:{}", cur_td.to_hex()),
+                            format!("cyclic .tree reference to {child_hex}"),
+                        ));
+                        continue;
+                    }
+                    if dfs_color.get(&child_d).copied() == Some(2)
+                        || checked_trees_global.contains(&child_d)
+                    {
+                        continue;
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        valid_trees.entry(child_d)
+                    {
+                        if corrupt_trees.contains(&child_d) {
+                            corrupt.insert(CorruptEntry::new(
+                                format!("missing-tree:{child_hex}"),
+                                format!(
+                                    "tree {} references corrupt child .tree {}",
+                                    cur_td.to_hex(),
+                                    child_hex
+                                ),
+                            ));
+                            continue;
+                        }
+                        match cas.get_tree_verified(canon, child_d, limits) {
+                            Ok(loaded) => {
+                                slot.insert(loaded);
+                                trees += 1;
+                            }
+                            Err(e) if e.code == ErrorCode::CasCorrupt => {
+                                corrupt_trees.insert(child_d);
+                                corrupt.insert(CorruptEntry::new(
+                                    format!("missing-tree:{child_hex}"),
+                                    format!(
+                                        "tree {} references missing child .tree {}",
+                                        cur_td.to_hex(),
+                                        child_hex
+                                    ),
+                                ));
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    dfs_color.insert(child_d, 1);
+                    stack.push((child_d, cur_depth + 1, 0));
+                }
+                ModeTag::RegularFile | ModeTag::ExecutableFile => {
+                    let tree_collision = valid_trees.contains_key(&child_d)
+                        || canon
+                            .join("objects")
+                            .join("sha256")
+                            .join(&child_hex[0..2])
+                            .join(&child_hex[2..4])
+                            .join(format!("{child_hex}.tree"))
+                            .exists();
+                    if tree_collision {
+                        corrupt.insert(CorruptEntry::new(
+                            format!("tree:{}", cur_td.to_hex()),
+                            format!(
+                                "file entry {:?} references a .tree object {}",
+                                entry.name, child_hex
+                            ),
+                        ));
+                    } else if let std::collections::btree_map::Entry::Vacant(slot) =
+                        blob_lengths.entry(child_d)
+                    {
+                        let mut resolved = false;
+                        if !corrupt_blobs.contains(&child_d) {
+                            match cas
+                                .stream_blob_verified::<std::io::Sink>(canon, child_d, limits, None)
+                            {
+                                Ok(blen) => {
+                                    slot.insert(blen);
+                                    blobs += 1;
+                                    resolved = true;
+                                }
+                                Err(e) if e.code == ErrorCode::CasCorrupt => {
+                                    corrupt_blobs.insert(child_d);
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if !resolved {
+                            corrupt.insert(CorruptEntry::new(
+                                format!("missing-blob:{child_hex}"),
+                                format!(
+                                    "tree {} references missing or corrupt .blob {}",
+                                    cur_td.to_hex(),
+                                    child_hex
+                                ),
+                            ));
                         }
                     }
                 }
@@ -1718,12 +2050,13 @@ fn verify_cas_inner(
     // Verify <cas>/pins/ reachability pin-sets (strict decode, case-fold uniqueness, and root presence).
     let valid_receipt_actions: BTreeSet<Digest> =
         valid_receipts.iter().map(|r| r.action_digest).collect();
+    let valid_action_digests: BTreeSet<Digest> = valid_actions.keys().copied().collect();
     verify_pins_dir(
         cas,
         canon,
         limits,
         &valid_receipt_actions,
-        &valid_actions,
+        &valid_action_digests,
         &mut corrupt,
     )?;
 
@@ -1741,6 +2074,83 @@ fn verify_cas_inner(
         stale_gc_lock,
         corrupt: corrupt.into_iter().collect(),
     })
+}
+
+/// Checks `<cas>/` top-level entries against the positive allowlist
+/// `{"VERSION", "tmp", "sandboxes", "objects", "actions", "pins", "journal"}`.
+///
+/// Symlinks fail closed with `ERR_SYMLINK_FORBIDDEN` (exit 2), special files fail closed with
+/// `ERR_SPECIAL_FILE_FORBIDDEN` (exit 2), and any unexpected regular file or directory is recorded
+/// deterministically as a `CorruptEntry` (single-pass percent-encoded for non-UTF-8 OS filenames).
+fn check_cas_root_hygiene(
+    canon: &Path,
+    corrupt: &mut BTreeSet<CorruptEntry>,
+) -> Result<(), MtcError> {
+    const ALLOWED_ROOTS: &[&str] = &[
+        "VERSION",
+        "actions",
+        "journal",
+        "objects",
+        "pins",
+        "sandboxes",
+        "tmp",
+    ];
+
+    let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(canon)
+        .map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir CAS root failed: {e}")))?
+    {
+        let entry =
+            entry.map_err(|e| MtcError::new(ErrorCode::Io, format!("read_dir CAS root: {e}")))?;
+        entries.push((entry.file_name().as_bytes().to_vec(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (raw_name, path) in entries {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(MtcError::new(
+                    ErrorCode::Io,
+                    format!("lstat CAS root entry failed: {e}"),
+                ));
+            }
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(MtcError::new(
+                ErrorCode::SymlinkForbidden,
+                format!("symlink forbidden in CAS root: {}", path.display()),
+            ));
+        }
+        if !ft.is_file() && !ft.is_dir() {
+            return Err(MtcError::new(
+                ErrorCode::SpecialFileForbidden,
+                format!("special file forbidden in CAS root: {}", path.display()),
+            ));
+        }
+
+        match std::str::from_utf8(&raw_name) {
+            Ok(name_str) => {
+                if !ALLOWED_ROOTS.contains(&name_str) {
+                    corrupt.insert(CorruptEntry::new(
+                        name_str.to_owned(),
+                        "unexpected top-level entry in CAS root",
+                    ));
+                }
+            }
+            Err(_) => {
+                let encoded = percent_encode_uri_bytes(&raw_name);
+                corrupt.insert(CorruptEntry::with_raw_uri_bytes(
+                    encoded,
+                    "unexpected non-UTF-8 top-level entry in CAS root",
+                    raw_name,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_gc_interference(
